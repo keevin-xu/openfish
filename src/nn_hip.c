@@ -5,6 +5,7 @@
 #include "nn_hip_shared.h"
 
 #include <openfish/openfish_error.h>
+#include <openfish/trace.h>
 
 #include <hip/hip_runtime.h>
 #include <stdlib.h>
@@ -240,8 +241,11 @@ void hip_memset_sync(void *dst, int value, uint64_t bytes) {
     HIP_CHECK(hipDeviceSynchronize());
 }
 
+// The profiler's "ph:wait_igpu" range: the CPU waiting for all queued iGPU work (copies, memsets, kernels).
 void hip_sync(void) {
+    TRACE_PUSH("ph:wait_igpu");
     HIP_CHECK(hipDeviceSynchronize());
+    TRACE_POP();
 }
 
 void hip_copy_async(void *dst, const void *src, uint64_t bytes) {

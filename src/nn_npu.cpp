@@ -22,6 +22,7 @@
 #endif
 
 #include <openfish/openfish_error.h>
+#include <openfish/trace.h>
 
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
@@ -167,6 +168,7 @@ bool guard_on() {
 
 void guard_arm(xrt::bo &bo, void *map, uint64_t bytes) {
     if (!guard_on()) return;
+    TRACE_SCOPE("ph:guard_arm");
     const uint64_t g = std::min(bytes, kGuardBytes), off = bytes - g;
     std::memset(static_cast<uint8_t *>(map) + off, 0xFF, g);
     bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, g, off);
@@ -190,6 +192,7 @@ bool guard_marked(const void *p, uint64_t g, uint64_t elem_bytes) {
 // Call after the output BO's bo.sync(FROM_DEVICE), before reading it.
 void guard_wait(xrt::bo &bo, const void *map, uint64_t bytes, uint64_t elem_bytes, npu_stats_t &stats) {
     if (!guard_on()) return;
+    TRACE_SCOPE("ph:guard");
     const uint64_t g = std::min(bytes, kGuardBytes), off = bytes - g;
     const uint8_t *tail = static_cast<const uint8_t *>(map) + off;
     if (!guard_marked(tail, g, elem_bytes)) return;
@@ -205,6 +208,28 @@ void guard_wait(xrt::bo &bo, const void *map, uint64_t bytes, uint64_t elem_byte
     }
     stats.guard_wait += seconds_since(t0);
 }
+
+// Start one NPU launch and wait for it. Its profiler range ("ph:npu_run") is the NPU's busy time as the host sees it,
+// submission and completion latency included.
+void launch_wait(xrt::run &run, const std::string &what) {
+    TRACE_SCOPE("ph:npu_run");
+    run.start();
+    if (run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
+        throw std::runtime_error(what + " launch timed out after 60 s");
+    }
+}
+
+#ifdef OPENFISH_TRACE
+// Profiler range name "npu:<op>" for an op's whole NPU call, one stable string per op.
+const char *npu_trace_name(const std::string &op) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::string> names;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = names.find(op);
+    if (it == names.end()) it = names.emplace(op, "npu:" + op).first;
+    return it->second.c_str();
+}
+#endif
 
 // Zero-copy iGPU <-> NPU buffer (porting_targets.md B1; npu/test/zero_copy_test.cpp method D): iGPU memory
 // (hipMalloc in nn_hip.c) exported as a dma-buf and imported into XRT, so iGPU copies and the NPU kernel use the same
@@ -378,6 +403,7 @@ void init_common() {
 }
 
 elementwise_kernel_t *load_silu_mul() {
+    TRACE_SCOPE("setup:load");
     const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_ARTIFACTS is not set");
@@ -402,6 +428,7 @@ elementwise_kernel_t *load_silu_mul() {
 }
 
 gemm_kernel_t *load_gemm(const std::string &op, uint64_t K, uint64_t N) {
+    TRACE_SCOPE("setup:load");
     const char *dir = std::getenv("OPENFISH_NPU_GEMM_ARTIFACTS");
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_GEMM_ARTIFACTS is not set");
@@ -433,6 +460,7 @@ gemm_kernel_t *load_gemm(const std::string &op, uint64_t K, uint64_t N) {
 template <typename In, typename Out>
 static void silu_mul_impl(const In *x, Out *o, uint64_t MN, uint64_t K) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:silu_mul");
     try {
         if (!g_silu_mul) {
             g_silu_mul = load_silu_mul();
@@ -451,9 +479,11 @@ static void silu_mul_impl(const In *x, Out *o, uint64_t MN, uint64_t K) {
         for (uint64_t l = 0; l < launches; ++l) {
             const uint64_t begin = l * n;
             const uint64_t count = std::min(n, total - begin);
+            TRACE_SCOPE("launch");
 
             auto t0 = clock_type::now();
             // openfish row layout [y ‖ gate] -> kernel args (gate, up)
+            TRACE_PUSH("ph:in");
             parallel_for(count, g_threads, [&](uint64_t a, uint64_t b) {
                 for (uint64_t i = a; i < b; ++i) {
                     const uint64_t e = begin + i;
@@ -467,24 +497,28 @@ static void silu_mul_impl(const In *x, Out *o, uint64_t MN, uint64_t K) {
                 std::memset(k.in0 + count, 0, (n - count) * sizeof(uint16_t));
                 std::memset(k.in1 + count, 0, (n - count) * sizeof(uint16_t));
             }
+            TRACE_POP();
+            TRACE_PUSH("ph:sync_to");
             k.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
             k.bo_in1.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
             guard_arm(k.bo_out, k.out, n * sizeof(uint16_t));
             auto t1 = clock_type::now();
 
-            k.run.start();
-            if (k.run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-                throw std::runtime_error("silu_mul launch timed out after 60 s");
-            }
+            launch_wait(k.run, "silu_mul");
             auto t2 = clock_type::now();
 
+            TRACE_PUSH("ph:sync_from");
             k.bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            TRACE_POP();
             guard_wait(k.bo_out, k.out, n * sizeof(uint16_t), 2, k.stats);
+            TRACE_PUSH("ph:out");
             parallel_for(count, g_threads, [&](uint64_t a, uint64_t b) {
                 for (uint64_t i = a; i < b; ++i) {
                     store_bf16(o[begin + i], k.out[i]);
                 }
             });
+            TRACE_POP();
             auto t3 = clock_type::now();
 
             k.stats.t_in += std::chrono::duration<double>(t1 - t0).count();
@@ -544,6 +578,7 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
     auto w = g.weights.find(weight);
     if (w == g.weights.end() && g.method == "bfp16w") {
         // B[k, n] = weight[n, k].T rounded to bf16, then bfp16ebs8-packed (example pack_b_bfp16ebs8), resident
+        TRACE_SCOPE("setup:weights");
         std::vector<float> wr(K * N);
         parallel_for(K * N, g_threads, [&](uint64_t lo, uint64_t hi) {
             for (uint64_t i = lo; i < hi; ++i) wr[i] = bf16_to_f32(f32_to_bf16(weight[i]));
@@ -559,6 +594,7 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
     }
     if (w == g.weights.end()) {
         // B[k, n] = weight[n, k].T, bf16, resident for the process lifetime
+        TRACE_SCOPE("setup:weights");
         xrt::bo bo_b = xrt::ext::bo(g.device, K * N * sizeof(uint16_t));
         uint16_t *b = bo_b.map<uint16_t *>();
         parallel_for(K, g_threads, [&](uint64_t lo, uint64_t hi) {
@@ -591,6 +627,7 @@ static void gemm_bind_host(gemm_kernel_t &g) {
 template <typename In, typename Out>
 static void linear_impl(const char *op, const In *x, Out *out, const float *weight, uint64_t rows, uint64_t K, uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE(npu_trace_name(op));
     try {
         npu_stats_t *sp = nullptr;
         gemm_kernel_t &g = gemm_prepare(op, weight, K, N, sp);
@@ -602,8 +639,10 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
         for (uint64_t l = 0; l < launches; ++l) {
             const uint64_t begin = l * m;
             const uint64_t count = std::min(m, rows - begin);
+            TRACE_SCOPE("launch");
 
             auto t1 = clock_type::now();
+            TRACE_PUSH("ph:in");
             parallel_for(count * K, g_threads, [&](uint64_t lo, uint64_t hi) {
                 for (uint64_t i = lo; i < hi; ++i) {
                     g.a[i] = to_bf16(x[begin * K + i]);
@@ -612,7 +651,10 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
             if (count < m) {
                 std::memset(g.a + count * K, 0, (m - count) * K * sizeof(uint16_t));
             }
+            TRACE_POP();
+            TRACE_PUSH("ph:sync_to");
             g.bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
             // guard the output this call reads (the fp32 accumulator, or the bf16 result)
             if constexpr (std::is_same<Out, float>::value) {
                 if (g.c32) guard_arm(g.bo_c32, g.c32, m * N * sizeof(float));
@@ -621,10 +663,7 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
             }
             auto t2 = clock_type::now();
 
-            g.run.start();
-            if (g.run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-                throw std::runtime_error(std::string(op) + " launch timed out after 60 s");
-            }
+            launch_wait(g.run, op);
             auto t3 = clock_type::now();
 
             if constexpr (std::is_same<Out, float>::value) {
@@ -632,21 +671,29 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
                     throw std::runtime_error(std::string(op) + ": f32 output requested but the GEMM ELF is bfp16w "
                                              "(bf16 output only; unset OPENFISH_NPU_GEMM_OUT)");
                 }
+                TRACE_PUSH("ph:sync_from");
                 g.bo_c32.sync(XCL_BO_SYNC_BO_FROM_DEVICE);  // fp32 accumulator
+                TRACE_POP();
                 guard_wait(g.bo_c32, g.c32, m * N * sizeof(float), 4, stats);
+                TRACE_PUSH("ph:out");
                 parallel_for(count * N, g_threads, [&](uint64_t lo, uint64_t hi) {
                     std::memcpy(out + begin * N + lo, g.c32 + lo, (hi - lo) * sizeof(float));
                 });
+                TRACE_POP();
             } else {
                 if (!g.c16) {
                     throw std::runtime_error(std::string(op) + ": bf16 output requested but the GEMM ELF is f32-out "
                                              "(set OPENFISH_NPU_GEMM_OUT=f32)");
                 }
+                TRACE_PUSH("ph:sync_from");
                 g.bo_c16.sync(XCL_BO_SYNC_BO_FROM_DEVICE);  // bf16 output of the cast launch
+                TRACE_POP();
                 guard_wait(g.bo_c16, g.c16, m * N * sizeof(uint16_t), 2, stats);
+                TRACE_PUSH("ph:out");
                 parallel_for(count * N, g_threads, [&](uint64_t lo, uint64_t hi) {
                     std::memcpy(out + begin * N + lo, g.c16 + lo, (hi - lo) * sizeof(uint16_t));
                 });
+                TRACE_POP();
             }
             auto t4 = clock_type::now();
 
@@ -715,6 +762,7 @@ kernel3_t &get_kernel3(const std::string &name) {
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_ARTIFACTS is not set");
     }
+    TRACE_SCOPE("setup:load");
     const std::string json = read_file(std::string(dir) + "/" + name + ".json");
     init_common();
     auto *k = new kernel3_t(name, dir, json);
@@ -738,6 +786,7 @@ npu_stats_t &op_stats(const char *op) {
 void rows_upload_b(kernel3_t &k, npu_stats_t &stats, const float *bconst) {
     auto t0 = clock_type::now();
     if (k.b_key != bconst) {
+        TRACE_SCOPE("setup:weights");  // every call for rmsnorm (each layer has its own norm weight)
         parallel_for(k.b, g_threads, [&](uint64_t lo, uint64_t hi) {
             for (uint64_t i = lo; i < hi; ++i) k.pb[i] = f32_to_bf16(bconst[i]);
         });
@@ -754,24 +803,30 @@ void run_rows(kernel3_t &k, npu_stats_t &stats, const In *x, Out *y, uint64_t ro
     for (uint64_t l = 0; l < launches; ++l) {
         const uint64_t begin = l * k.m;
         const uint64_t count = std::min(k.m, rows - begin);
+        TRACE_SCOPE("launch");
         auto t1 = clock_type::now();
+        TRACE_PUSH("ph:in");
         parallel_for(count * k.n, g_threads, [&](uint64_t lo, uint64_t hi) {
             for (uint64_t i = lo; i < hi; ++i) k.pa[i] = to_bf16(x[begin * k.n + i]);
         });
         if (count < k.m) std::memset(k.pa + count * k.n, 0, (k.m - count) * k.n * sizeof(uint16_t));
+        TRACE_POP();
+        TRACE_PUSH("ph:sync_to");
         k.bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        TRACE_POP();
         guard_arm(k.bo_c, k.pc, k.m * k.n * sizeof(uint16_t));
         auto t2 = clock_type::now();
-        k.run.start();
-        if (k.run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-            throw std::runtime_error(k.name + " launch timed out after 60 s");
-        }
+        launch_wait(k.run, k.name);
         auto t3 = clock_type::now();
+        TRACE_PUSH("ph:sync_from");
         k.bo_c.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        TRACE_POP();
         guard_wait(k.bo_c, k.pc, k.m * k.n * sizeof(uint16_t), 2, stats);
+        TRACE_PUSH("ph:out");
         parallel_for(count * k.n, g_threads, [&](uint64_t lo, uint64_t hi) {
             for (uint64_t i = lo; i < hi; ++i) store_bf16(y[begin * k.n + i], k.pc[i]);
         });
+        TRACE_POP();
         auto t4 = clock_type::now();
         stats.t_in += std::chrono::duration<double>(t2 - t1).count();
         stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
@@ -787,6 +842,7 @@ void run_rows(kernel3_t &k, npu_stats_t &stats, const In *x, Out *y, uint64_t ro
 template <typename T>
 static void rmsnorm_impl(const T *x, const float *weight, T *y, uint64_t rows, uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rmsnorm");
     try {
         kernel3_t &k = get_kernel3("rmsnorm_n" + std::to_string(N));
         if (k.n != N || k.b != N) throw std::runtime_error("rmsnorm shape mismatch");
@@ -800,6 +856,7 @@ static void rmsnorm_impl(const T *x, const float *weight, T *y, uint64_t rows, u
 template <typename T>
 static void rope_impl(const T *x, const float *lut, T *y, uint64_t rows, uint64_t head_dim) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rope");
     try {
         kernel3_t &k = get_kernel3("rope_d" + std::to_string(head_dim));
         if (k.n != head_dim || rows % k.m) {
@@ -863,6 +920,7 @@ eltwise_kernel_t &get_eltwise(const std::string &name) {
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_ARTIFACTS is not set");
     }
+    TRACE_SCOPE("setup:load");
     const std::string json = read_file(std::string(dir) + "/" + name + ".json");
     init_common();
     auto *k = new eltwise_kernel_t(name, dir, json);
@@ -879,26 +937,32 @@ void run_eltwise(eltwise_kernel_t &k, npu_stats_t &stats, const uint16_t *a, con
     for (uint64_t l = 0; l < launches; ++l) {
         const uint64_t begin = l * k.n;
         const uint64_t count = std::min(k.n, total - begin);
+        TRACE_SCOPE("launch");
         auto t0 = clock_type::now();
         for (int i = 0; i < k.inputs; ++i) {
+            TRACE_PUSH("ph:in");
             parallel_for(count, g_threads, [&](uint64_t lo, uint64_t hi) {
                 std::memcpy(k.in[i] + lo, src[i] + begin + lo, (hi - lo) * sizeof(uint16_t));
             });
             if (count < k.n) std::memset(k.in[i] + count, 0, (k.n - count) * sizeof(uint16_t));
+            TRACE_POP();
+            TRACE_PUSH("ph:sync_to");
             k.bo_in[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
         }
         guard_arm(k.bo_out, k.out, k.n * sizeof(uint16_t));
         auto t1 = clock_type::now();
-        k.run.start();
-        if (k.run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-            throw std::runtime_error(k.name + " launch timed out after 60 s");
-        }
+        launch_wait(k.run, k.name);
         auto t2 = clock_type::now();
+        TRACE_PUSH("ph:sync_from");
         k.bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        TRACE_POP();
         guard_wait(k.bo_out, k.out, k.n * sizeof(uint16_t), 2, stats);
+        TRACE_PUSH("ph:out");
         parallel_for(count, g_threads, [&](uint64_t lo, uint64_t hi) {
             std::memcpy(o + begin + lo, k.out + lo, (hi - lo) * sizeof(uint16_t));
         });
+        TRACE_POP();
         auto t3 = clock_type::now();
         stats.t_in += std::chrono::duration<double>(t1 - t0).count();
         stats.t_kernel += std::chrono::duration<double>(t2 - t1).count();
@@ -979,6 +1043,7 @@ static eltwise_kernel_t &axpy_kernel(float alpha) {
 
 void axpy_npu_bf16(float alpha, const uint16_t *x, const uint16_t *y, uint16_t *out, uint64_t n) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:residual");
     try {
         eltwise_kernel_t &k = axpy_kernel(alpha);
         run_eltwise(k, op_stats("residual"), x, y, out, n);
@@ -990,6 +1055,7 @@ void axpy_npu_bf16(float alpha, const uint16_t *x, const uint16_t *y, uint16_t *
 
 void silu_npu_bf16(const uint16_t *x, uint16_t *out, uint64_t n) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:swish");
     try {
         eltwise_kernel_t &k = get_eltwise("silu");
         if (k.inputs != 1) throw std::runtime_error("silu manifest: expected 1 input");
@@ -1004,6 +1070,7 @@ void silu_npu_bf16(const uint16_t *x, uint16_t *out, uint64_t n) {
 static rqr_kernel_t &rqr_prepare(const float *norm_w, const float *wqkv, const float *lut, uint64_t rows, uint64_t T,
                                  npu_stats_t *&stats_out) {
     if (!g_rqr) {
+        TRACE_SCOPE("setup:load");
         const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
         if (!dir) throw std::runtime_error("OPENFISH_NPU_ARTIFACTS is not set");
         const std::string json = read_file(std::string(dir) + "/rms_qkv_rope.json");
@@ -1023,6 +1090,7 @@ static rqr_kernel_t &rqr_prepare(const float *norm_w, const float *wqkv, const f
     }
     auto t0 = clock_type::now();
     if (k.lut_key != lut || k.lut_T != T) {
+        TRACE_SCOPE("setup:weights");
         k.luts.clear();
         const uint64_t per = m * d;  // m positions x heads rows x head_dim
         for (uint64_t t = 0; t < T; t += m) {
@@ -1034,10 +1102,12 @@ static rqr_kernel_t &rqr_prepare(const float *norm_w, const float *wqkv, const f
     }
     auto nw = k.normw.find(norm_w);
     if (nw == k.normw.end()) {
+        TRACE_SCOPE("setup:weights");
         nw = k.normw.emplace(norm_w, bf16_bo(k.device, d, [&](uint64_t i) { return norm_w[i]; })).first;
     }
     auto w = k.wqkv.find(wqkv);
     if (w == k.wqkv.end()) {
+        TRACE_SCOPE("setup:weights");
         std::vector<xrt::bo> v;
         for (uint64_t sl = 0; sl < 3; ++sl) {  // B[e, j] = W[sl*d + j, e]
             const float *ws = wqkv + sl * d * d;
@@ -1062,6 +1132,7 @@ static void rqr_bind_host(rqr_kernel_t &k) {
 void rms_qkv_rope_npu_bf16(const uint16_t *x, const float *norm_w, const float *wqkv, const float *lut, uint16_t *normed,
                            uint16_t *qkv, uint64_t rows, uint64_t T) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rms_qkv_rope");
     try {
         npu_stats_t *sp = nullptr;
         rqr_kernel_t &k = rqr_prepare(norm_w, wqkv, lut, rows, T, sp);
@@ -1071,25 +1142,30 @@ void rms_qkv_rope_npu_bf16(const uint16_t *x, const float *norm_w, const float *
         const uint64_t launches = rows / m;
         for (uint64_t l = 0; l < launches; ++l) {
             const uint64_t begin = l * m;
+            TRACE_SCOPE("launch");
             auto t1 = clock_type::now();
+            TRACE_PUSH("ph:in");
             const xrt::bo &lb = k.luts[(begin % T) / m];
             k.run.set_arg(9, lb);
             k.run.set_arg(10, lb);
             parallel_for(m * d, g_threads, [&](uint64_t lo, uint64_t hi) {
                 std::memcpy(k.p[0] + lo, x + begin * d + lo, (hi - lo) * sizeof(uint16_t));
             });
+            TRACE_POP();
+            TRACE_PUSH("ph:sync_to");
             k.bo[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
             for (int i : {2, 11, 12, 8}) guard_arm(k.bo[i], k.p[i], m * d * sizeof(uint16_t));
             auto t2 = clock_type::now();
-            k.run.start();
-            if (k.run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-                throw std::runtime_error("rms_qkv_rope launch timed out after 60 s");
-            }
+            launch_wait(k.run, "rms_qkv_rope");
             auto t3 = clock_type::now();
             for (int i : {2, 11, 12, 8}) {
+                TRACE_PUSH("ph:sync_from");
                 k.bo[i].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+                TRACE_POP();
                 guard_wait(k.bo[i], k.p[i], m * d * sizeof(uint16_t), 2, stats);
             }
+            TRACE_PUSH("ph:out");
             parallel_for(m, g_threads, [&](uint64_t lo, uint64_t hi) {
                 for (uint64_t r = lo; r < hi; ++r) {
                     const uint64_t row = begin + r;
@@ -1099,6 +1175,7 @@ void rms_qkv_rope_npu_bf16(const uint16_t *x, const float *norm_w, const float *
                     std::memcpy(qkv + row * 3 * d + 2 * d, k.p[8] + r * d, d * sizeof(uint16_t));
                 }
             });
+            TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
             stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
@@ -1147,6 +1224,7 @@ void shared_ensure(shared_buf_t &s, xrt::device &device, uint64_t bytes) {
         if (s.bytes < bytes) throw std::runtime_error("zero-copy buffer too small");
         return;
     }
+    TRACE_SCOPE("setup:alloc");
     int fd = -1;
     if (hip_shared_alloc(bytes, &s.dptr, &fd) != 0) {
         throw std::runtime_error("zero-copy: iGPU allocation / dma-buf export failed");
@@ -1161,12 +1239,14 @@ uint8_t *bytes_at(const shared_buf_t &s, uint64_t off) { return static_cast<uint
 // the launch, reads every output's tail back in one sync.
 void guard_arm_dev(shared_buf_t &s, uint64_t bytes) {
     if (!guard_on()) return;
+    TRACE_SCOPE("ph:guard_arm");
     const uint64_t g = std::min(bytes, kGuardBytes);
     hip_memset_async(bytes_at(s, bytes - g), 0xFF, g);
 }
 
 void guard_wait_dev(std::initializer_list<shared_buf_t *> bufs, uint64_t bytes, uint64_t elem_bytes, npu_stats_t &stats) {
     if (!guard_on()) return;
+    TRACE_SCOPE("ph:guard");
     const uint64_t g = std::min(bytes, kGuardBytes), off = bytes - g;
     static std::vector<uint8_t> tails;
     tails.resize(bufs.size() * g);
@@ -1193,13 +1273,6 @@ void guard_wait_dev(std::initializer_list<shared_buf_t *> bufs, uint64_t bytes, 
     }
 }
 
-void launch_wait(xrt::run &run, const std::string &what) {
-    run.start();
-    if (run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-        throw std::runtime_error(what + " launch timed out after 60 s");
-    }
-}
-
 }  // namespace
 
 // Per launch, every zero-copy op below: queue the iGPU copies of this launch's input rows into the shared input
@@ -1212,6 +1285,7 @@ template <typename Out>
 static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const float *weight, uint64_t rows, uint64_t K,
                             uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE(npu_trace_name(op));
     try {
         constexpr bool f32 = std::is_same<Out, float>::value;
         npu_stats_t *sp = nullptr;
@@ -1233,18 +1307,27 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         for (uint64_t l = 0; l < launches; ++l) {
             const uint64_t begin = l * m;
             const uint64_t count = std::min(m, rows - begin);
+            TRACE_SCOPE("launch");
             auto t1 = clock_type::now();
+            TRACE_PUSH("ph:in");
             hip_copy_async(g.zc_a.dptr, dx + begin * K, count * K * sizeof(uint16_t));
             if (count < m) hip_memset_async(bytes_at(g.zc_a, count * K * sizeof(uint16_t)), 0, (m - count) * K * sizeof(uint16_t));
             guard_arm_dev(zo, c_bytes);
+            TRACE_POP();
             hip_sync();
+            TRACE_PUSH("ph:sync_to");
             g.zc_a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
             auto t2 = clock_type::now();
             launch_wait(g.run, op);
             auto t3 = clock_type::now();
+            TRACE_PUSH("ph:sync_from");
             zo.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            TRACE_POP();
             guard_wait_dev({&zo}, c_bytes, eb, stats);
+            TRACE_PUSH("ph:out");
             hip_copy_async(dout + begin * N, zo.dptr, count * N * eb);
+            TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
             stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
@@ -1281,20 +1364,29 @@ static void eltwise_dev_run(K &k, shared_buf_t *zin, shared_buf_t &zout, xrt::bo
     for (uint64_t l = 0; l < launches; ++l) {
         const uint64_t begin = l * n;
         const uint64_t count = std::min(n, total - begin);
+        TRACE_SCOPE("launch");
         auto t0 = clock_type::now();
+        TRACE_PUSH("ph:in");
         for (int i = 0; i < ins; ++i) {
             hip_copy_async(zin[i].dptr, din[i] + begin, count * sizeof(uint16_t));
             if (count < n) hip_memset_async(bytes_at(zin[i], count * sizeof(uint16_t)), 0, (n - count) * sizeof(uint16_t));
         }
         guard_arm_dev(zout, bytes);
+        TRACE_POP();
         hip_sync();
+        TRACE_PUSH("ph:sync_to");
         for (int i = 0; i < ins; ++i) zin[i].bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        TRACE_POP();
         auto t1 = clock_type::now();
         launch_wait(k.run, what);
         auto t2 = clock_type::now();
+        TRACE_PUSH("ph:sync_from");
         zout.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        TRACE_POP();
         guard_wait_dev({&zout}, bytes, 2, stats);
+        TRACE_PUSH("ph:out");
         hip_copy_async(dout + begin, zout.dptr, count * sizeof(uint16_t));
+        TRACE_POP();
         auto t3 = clock_type::now();
         stats.t_in += std::chrono::duration<double>(t1 - t0).count();
         stats.t_kernel += std::chrono::duration<double>(t2 - t1).count();
@@ -1323,6 +1415,7 @@ void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, con
 // silu_mul: kernel args (gate, up, out)
 void silu_mul_npu_dev_bf16(const uint16_t *dgate, const uint16_t *dup, uint16_t *dout, uint64_t total) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:silu_mul");
     try {
         if (!g_silu_mul) g_silu_mul = load_silu_mul();
         elementwise_kernel_t &k = *g_silu_mul;
@@ -1337,6 +1430,7 @@ void silu_mul_npu_dev_bf16(const uint16_t *dgate, const uint16_t *dup, uint16_t 
 
 void axpy_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, uint16_t *dout, uint64_t n) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:residual");
     try {
         eltwise_kernel_t &k = axpy_kernel(alpha);
         const uint16_t *din[2] = {dx, dy};
@@ -1349,6 +1443,7 @@ void axpy_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, uint
 
 void silu_npu_dev_bf16(const uint16_t *dx, uint16_t *dout, uint64_t n) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:swish");
     try {
         eltwise_kernel_t &k = get_eltwise("silu");
         if (k.inputs != 1) throw std::runtime_error("silu manifest: expected 1 input");
@@ -1365,6 +1460,7 @@ void silu_npu_dev_bf16(const uint16_t *dx, uint16_t *dout, uint64_t n) {
 void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const float *wqkv, const float *lut, uint16_t *dnormed,
                                uint16_t *dq, uint16_t *dk, uint16_t *dv, uint64_t rows, uint64_t T) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rms_qkv_rope");
     try {
         npu_stats_t *sp = nullptr;
         rqr_kernel_t &k = rqr_prepare(norm_w, wqkv, lut, rows, T, sp);
@@ -1377,23 +1473,32 @@ void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const fl
         const uint64_t launches = rows / m;
         for (uint64_t l = 0; l < launches; ++l) {
             const uint64_t begin = l * m;
+            TRACE_SCOPE("launch");
             auto t1 = clock_type::now();
+            TRACE_PUSH("ph:in");
             const xrt::bo &lb = k.luts[(begin % T) / m];
             k.run.set_arg(9, lb);
             k.run.set_arg(10, lb);
             hip_copy_async(k.zc[0].dptr, dx + begin * d, bytes);
             for (int i : {2, 8, 11, 12}) guard_arm_dev(k.zc[i], bytes);
+            TRACE_POP();
             hip_sync();
+            TRACE_PUSH("ph:sync_to");
             k.zc[0].bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            TRACE_POP();
             auto t2 = clock_type::now();
             launch_wait(k.run, "rms_qkv_rope");
             auto t3 = clock_type::now();
+            TRACE_PUSH("ph:sync_from");
             for (int i : {2, 8, 11, 12}) k.zc[i].bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            TRACE_POP();
             guard_wait_dev({&k.zc[2], &k.zc[8], &k.zc[11], &k.zc[12]}, bytes, 2, stats);
+            TRACE_PUSH("ph:out");
             hip_copy_async(dnormed + begin * d, k.zc[2].dptr, bytes);
             hip_copy_async(dq + begin * d, k.zc[11].dptr, bytes);  // q_roped
             hip_copy_async(dk + begin * d, k.zc[12].dptr, bytes);  // k_roped
             hip_copy_async(dv + begin * d, k.zc[8].dptr, bytes);   // v
+            TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
             stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
@@ -1424,18 +1529,27 @@ static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, u
     for (uint64_t l = 0; l < launches; ++l) {
         const uint64_t begin = l * k.m;
         const uint64_t count = std::min(k.m, rows - begin);
+        TRACE_SCOPE("launch");
         auto t1 = clock_type::now();
+        TRACE_PUSH("ph:in");
         hip_copy_async(k.zc_a.dptr, dx + begin * n, count * n * sizeof(uint16_t));
         if (count < k.m) hip_memset_async(bytes_at(k.zc_a, count * n * sizeof(uint16_t)), 0, (k.m - count) * n * sizeof(uint16_t));
         guard_arm_dev(k.zc_c, bytes);
+        TRACE_POP();
         hip_sync();
+        TRACE_PUSH("ph:sync_to");
         k.zc_a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        TRACE_POP();
         auto t2 = clock_type::now();
         launch_wait(k.run, k.name);
         auto t3 = clock_type::now();
+        TRACE_PUSH("ph:sync_from");
         k.zc_c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        TRACE_POP();
         guard_wait_dev({&k.zc_c}, bytes, 2, stats);
+        TRACE_PUSH("ph:out");
         hip_copy_async(dy + begin * n, k.zc_c.dptr, count * n * sizeof(uint16_t));
+        TRACE_POP();
         auto t4 = clock_type::now();
         stats.t_in += std::chrono::duration<double>(t2 - t1).count();
         stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
@@ -1454,6 +1568,7 @@ static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, u
 
 void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy, uint64_t rows, uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rmsnorm");
     try {
         kernel3_t &k = get_kernel3("rmsnorm_n" + std::to_string(N));
         if (k.n != N || k.b != N) throw std::runtime_error("rmsnorm shape mismatch");
@@ -1466,6 +1581,7 @@ void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy,
 
 void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint64_t rows, uint64_t head_dim) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:rope");
     try {
         kernel3_t &k = get_kernel3("rope_d" + std::to_string(head_dim));
         if (k.n != head_dim || rows % k.m) {

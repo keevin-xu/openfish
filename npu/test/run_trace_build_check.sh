@@ -1,13 +1,15 @@
 #!/bin/bash
-# Profiler step 1 check (custom-profiler branch): the trace=1 build flag and the first markers (infer, decode in
-# src/basecall.cpp). Run on zhang-ryzen2 from ~/slorado without ~/npu-env.sh, after
+# Profiler build check (custom-profiler branch): the trace=1 build flag and the markers (step 1: infer/decode; step 2:
+# the full tree, npu-adapting/profiler-plan.md). Usage: run_trace_build_check.sh [tag] (default trace-check).
+# Run on zhang-ryzen2 from ~/slorado without ~/npu-env.sh, after
 #   OUT=~/p0/bin/custom-profiler VARIANTS="rocm-npu rocm-npu-trace" openfish/npu/scripts/build_slorado_variants.sh
 # Checks:
 #  1. the normal build (rocm-npu, no trace=1) has no roctx dependency; the trace build has one
 #  2. 3 reads, comb12 all zero-copy (R26 setup, -K 3): reference binary, new normal build, trace build run plain,
 #     trace build under rocprofv3: every FASTQ bit-identical to the reference; wall times side by side
-#  3. the traced run's marker table has the infer/decode ranges, and the iGPU kernels fall inside infer
-# Output: $OPENFISH_PROF_DIR (default ~/custom-profiling-logs) / <date_time>_trace-step1/
+#  3. the traced run's marker tree (profiler_tree_check.py): nesting, per-op NPU launches / run time vs [nn_npu], stage
+#     ranges vs slorado's stage timers
+# Output: $OPENFISH_PROF_DIR (default ~/custom-profiling-logs) / <date_time>_<tag>/
 set -uo pipefail
 cd ~/slorado
 
@@ -16,7 +18,7 @@ if pgrep -f "[s]lorado-rocm|[r]ocprofv3|[r]un_1023" > /dev/null; then
 fi
 
 ROOT=${OPENFISH_PROF_DIR:-$HOME/custom-profiling-logs}
-D=$ROOT/$(date +%Y-%m-%d_%H%M%S)_trace-step1
+D=$ROOT/$(date +%Y-%m-%d_%H%M%S)_${1:-trace-check}
 mkdir -p "$D"
 echo "output: $D"
 
@@ -71,30 +73,6 @@ echo; echo "== wall time / peak RSS"
 for t in ref new trace_plain trace_rocprof; do
     printf "%-14s %s  %s kB\n" $t "$(grep 'Elapsed (wall' $D/$t.log | awk '{print $NF}')" "$(grep 'Maximum resident' $D/$t.log | awk '{print $NF}')"
 done
-echo; echo "== markers (trace_rocprof)"
+echo; echo "== marker tree (trace_rocprof)"
 du -sh "$D/trace"
-/usr/bin/python3 - "$D/trace" <<'EOF'
-import csv, glob, sys, collections
-d = sys.argv[1]
-def rows(part):
-    f = glob.glob(f"{d}/**/*{part}.csv", recursive=True)
-    return list(csv.DictReader(open(f[0]))) if f else []
-marks = [(int(r["Start_Timestamp"]), int(r["End_Timestamp"]), r["Function"]) for r in rows("marker_api_trace")]
-kern = [(int(r["Start_Timestamp"]), int(r["End_Timestamp"])) for r in rows("kernel_trace")]
-by = collections.defaultdict(list)
-for s, e, n in marks:
-    by[n].append((s, e))
-for n, iv in sorted(by.items()):
-    print(f"  {n:8s} {len(iv):3d} ranges, total {sum(e - s for s, e in iv) / 1e9:7.3f} s")
-infer = sorted(by.get("infer", []))
-ktot = sum(e - s for s, e in kern)
-kin = 0
-for s, e in kern:
-    if any(a <= s and e <= b for a, b in infer):
-        kin += e - s
-print(f"  iGPU kernel time inside infer ranges: {kin / 1e9:.3f} of {ktot / 1e9:.3f} s ({100 * kin / max(ktot, 1):.1f}%)")
-ok = "infer" in by and "decode" in by and all(e > s for s, e, _ in marks)
-print("MARKER CHECK PASS" if ok else "MARKER CHECK FAIL")
-EOF
-echo; echo "== slorado stage timers (trace_rocprof)"
-grep -i -E "infer|decode" "$D/trace_rocprof.log" | grep -v -i "warning" | head -6
+/usr/bin/python3 openfish/npu/test/profiler_tree_check.py "$D/trace" "$D/trace_rocprof.log"
