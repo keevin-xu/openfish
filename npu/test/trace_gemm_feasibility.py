@@ -5,7 +5,7 @@ with trace_size set, run one launch on the NPU, save the raw trace and parse it 
 
 usage (on zhang-ryzen2, after `source ~/npu-env.sh`, under the NPU lock):
   trace_gemm_feasibility.py --out-dir DIR [--m 4096 --k 512 --n 4096] [--mmul native] [--trace-size 16777216]
-                            [--format elf|xclbin] [--herd-m 4]
+                            [--format elf|xclbin] [--herd-m 4] [--trace-size 0 --perf-iters 20]
 
 Writes into DIR: build/ (mm.o and the AIR project), trace.txt (raw), trace.json (parsed, Perfetto), result.json.
 Nothing is written to the repo tree or to mlir-air. Exit code = the runner's (0 = output matched).
@@ -32,6 +32,9 @@ ap.add_argument("--n", type=int, default=4096)
 ap.add_argument("--mmul", choices=["bfp16", "native"], default="native")
 ap.add_argument("--trace-size", type=int, default=16 << 20)
 ap.add_argument("--format", choices=["elf", "xclbin"], default="elf")
+ap.add_argument("--perf-iters", type=int, default=0,
+                help="time the kernel over this many launches (mlir-air XRTRunner timing loop, after 10 warmups); use with "
+                     "--trace-size 0 for an untraced timing run")
 ap.add_argument("--herd-m", type=int, default=8,
                 help="herd columns; tracing shifts the cores one column right, so 8 (all columns, production) cannot be traced")
 ap.add_argument("--out-dir", required=True)
@@ -67,13 +70,15 @@ C = A.astype(np.float32) @ B.astype(np.float32)
 runner = XRTRunner(verbose=False, omit_while_true_loop=False, runtime_loop_tiling_sizes=[2, 2], stack_size=2048,
                    output_format=args.format, instance_name="matmul_bf16" if args.format == "elf" else "",
                    target_device="npu2", trace_size=args.trace_size, trace_offset=C.nbytes,
-                   trace_file=str(out / "trace.txt"))
+                   trace_file=str(out / "trace.txt"), n_perf_iters=args.perf_iters, n_warmup_iters=10,
+                   perf_flops=2.0 * M * K * N if args.perf_iters else None)
 t0 = time.time()
 rc = runner.run_test(module, inputs=[A, B], expected_outputs=[C], rtol=0.04, atol=0.05, max_mismatch_percentage=1)
 elapsed = time.time() - t0
 
 result = dict(m=M, k=K, n=N, herd=f"{TILE['herd_m']}x{TILE['herd_n']}", mmul=args.mmul, format=args.format, trace_size=args.trace_size, runner_exit=rc,
-              compile_and_run_s=round(elapsed, 1))
+              compile_and_run_s=round(elapsed, 1), perf_iters=args.perf_iters,
+              latency_us=getattr(runner, "last_latency_us", None))
 raw = out / "trace.txt"
 if raw.exists():
     words = [w.strip() for w in raw.read_text().split()]
