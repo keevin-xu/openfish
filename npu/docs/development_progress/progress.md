@@ -199,3 +199,7 @@ iGPU copies + syncs 11.9 s. Ledger R26 / D31.
 ## 2026-12-04 — custom profiler, step 3 (branch custom-profiler)
 - `npu/scripts/profile_run.sh <tag>`: one folder per profiled run under `~/custom-profiling-logs` (symlink to /srv/storage): gzipped rocprofv3 CSVs + Perfetto trace, run.json, stdout.log, power.log, reads.fastq, summary/tree_check.txt. Checks nobody else is on the NPU first. 3-read tests: comb12 zero-copy (bit-identical to the step-2 reference, tree check pass, 36 MB) and iGPU-only (tree check pass, 2 MB).
 - iGPU ops: `op:` ranges only cover kernel queueing; the processing script needs HIP launch calls (`--hip-runtime-trace`) or an overlap rule to put iGPU kernels under ops.
+
+## 2026-12-04 — custom profiler, steps 4-5 (branch custom-profiler)
+- `npu/scripts/proftrace.py` (shared parser), `profile_summary.py <run>` (tables, 3-lane Perfetto timeline, SVG charts, report.html; stdlib only), `profile_compare.py <A> <B>`. `profile_run.sh` records HIP calls by default (exact placement of every iGPU kernel under the op that queued it) and runs the summary.
+- One 50-read profiled run, comb12 all zero-copy: 50/50 bit-identical to R26, +11% wall under the profiler. Inference 83.9 s: NPU busy 76%, iGPU busy 13.7%, never both, neither 10.3%.
