@@ -186,3 +186,8 @@ After the 2 MiB allocation fix (debug_log 2026-10-24), every op group runs zero-
 50 reads (group by group and as cumulative comb12 runs). comb12 with `OPENFISH_NPU_ZEROCOPY` = all ops: 86.9 s vs 119.4 s,
 peak RAM 6.66 → 2.43 GB, identity unchanged (−0.0018 vs iGPU-only 9.8 s). Remaining: NPU kernels 64.6 s, per-launch
 iGPU copies + syncs 11.9 s. Ledger R26 / D31.
+
+## 2026-12-04 — custom profiler, step 1 (branch custom-profiler)
+- `include/openfish/trace.h`: TRACE_PUSH / TRACE_POP / TRACE_SCOPE. With `trace=1` (rocm=1 builds; `-DOPENFISH_TRACE`, links `-lrocprofiler-sdk-roctx`) they are roctx ranges that `rocprofv3 --marker-trace` records; otherwise they compile to nothing. Build variant `rocm-npu-trace` in `npu/scripts/build_slorado_variants.sh`.
+- rocprofv3 needs `libhsa-amd-aqlprofile64.so.1` (package `hsa-amd-aqlprofile`, not installed system-wide): unpacked without sudo into `~/tools/aqlprofile/`, added to LD_LIBRARY_PATH by the test scripts.
+- First markers `infer` / `decode` in slorado `src/basecall.cpp`. 3-read check (`npu/test/run_trace_build_check.sh`): FASTQs bit-identical to the reference binary 6536ed3a; `infer` marker = 43.503 s = slorado's time_infer; trace build not slower unprofiled (45.33 vs 45.58 s); +3% under rocprofv3. Same-device iGPU copies appear in the kernel trace as `__amd_rocclr_copyBuffer`, not in the memory-copy trace.
