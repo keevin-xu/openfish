@@ -105,18 +105,18 @@ def analyze(names, cores, vec, first, last, tile):
 
 
 def svg_cores(res, path, title):
-    W, x0, x1 = 1100, 120, 1080
+    W, x0, x1 = 1100, 120, 1030
     rows = list(res.items())
     H = 60 + 26 * len(rows) + 70
     p = ps.svg_open(W, H, title)
     hi = max(r["_calls"][-1][1] for _, r in rows)
     y = 44
     for name, r in rows:
+        end = x0 + (x1 - x0) * r["_calls"][-1][1] / hi
         p.append(f"<text x='{x0 - 10}' y='{y + 14}' text-anchor='end' fill='#1d2329'>core {html.escape(name)}</text>")
-        p.append(f"<rect x='{x0}' y='{y}' width='{x1 - x0}' height='18' fill='{GAP}'/>")
+        p.append(f"<rect x='{x0}' y='{y}' width='{end - x0:.1f}' height='18' fill='{GAP}'/>")
         ps.density_lane(p, r["_mat"], 0, hi, x0, x1, y, 18, COMPUTE)
         ps.density_lane(p, r["_zero"], 0, hi, x0, x1, y, 18, ZERO)
-        end = x0 + (x1 - x0) * r["_calls"][-1][1] / hi
         p.append(f"<line x1='{end:.1f}' y1='{y - 2}' x2='{end:.1f}' y2='{y + 20}' stroke='#b23b2e' stroke-width='1.5'/>")
         p.append(f"<text x='{x1 + 4}' y='{y + 14}' fill='#5d6873' font-size='11'>{r['matmul_pct']:.1f}%</text>")
         y += 26
