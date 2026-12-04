@@ -98,7 +98,10 @@ def check_roctx(d):
               f"{(kr[1]-kr[0])/1e6:.3f} ms (starts {(k[0]-kr[0])/1e3:.1f} us after, ends {(kr[1]-k[1])/1e3:.1f} us before)")
         ok &= inside
 
+    # device-to-device copies on one iGPU run as a blit kernel (__amd_rocclr_copyBuffer), so they are in the kernel
+    # trace; the memory-copy trace only has host<->device copies
     cr = byname["igpu_copy_sync"]
+    copies = copies + [k for k in kernels if "copyBuffer" in k[2]]
     inside_copies = [c for c in copies if cr[0] <= c[0] and c[1] <= cr[1]]
     if not inside_copies:
         print(f"  FAIL no copy row inside igpu_copy_sync ({len(copies)} copy rows: "
