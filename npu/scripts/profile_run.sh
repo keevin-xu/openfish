@@ -6,12 +6,15 @@
 #   $OPENFISH_PROF_DIR/<YYYY-MM-DD_HHMMSS>_<tag>/
 #     trace/        raw rocprofv3 output: slorado_marker_api_trace.csv (CPU + NPU), slorado_kernel_trace.csv (iGPU
 #                   kernels and device-to-device copies), slorado_memory_copy_trace.csv (host<->iGPU copies),
+#                   slorado_hip_api_trace.csv (HIP calls, links kernels to the op that queued them),
 #                   slorado_agent_info.csv; .csv gzipped unless PROF_GZIP=0; slorado_results.pftrace (Perfetto)
 #     run.json      tag, times, command, binary + sha256, commits, every OPENFISH_* setting, wall time, peak RSS, power
+#     clocks.txt    wall-clock and monotonic (trace) time read together before the run, to place power.log on the trace
 #     stdout.log    slorado's output: [nn_npu] stats and stage timers, then /usr/bin/time -v
-#     power.log     rocm-smi power and iGPU use, once a second
+#     power.log     rocm-smi power and iGPU use, once a second (wall-clock time)
 #     reads.fastq   basecalls
-#     summary/      tree_check.txt now (profiler_tree_check.py); the processing script adds the rest
+#     summary/      tree_check.txt (profiler_tree_check.py) and profile_summary.py's output (summary.md/.json,
+#                   timeline.json, *.svg, report.html)
 #
 # usage: profile_run.sh <tag>
 # Settings (environment; defaults in brackets):
@@ -24,6 +27,9 @@
 #   PROF_GZIP              gzip the CSVs after the run [1]
 #   PROF_PFTRACE           keep the Perfetto file [1]; 0 deletes it (the CSVs hold the same data)
 #   PROF_REF_FASTQ         compare reads.fastq with this FASTQ (compare.txt) [none]
+#   PROF_TRACE             0: run the same command without rocprofv3 (an unprofiled baseline in the same layout) [1]
+#   PROF_HIP_TRACE         also record the HIP runtime calls (--hip-runtime-trace) [1]
+#   PROF_SUMMARY           run profile_summary.py on the folder afterwards [1]
 #   ROCPROF_EXTRA          extra rocprofv3 options, e.g. a --collection-period window [none]
 set -uo pipefail
 
@@ -89,10 +95,15 @@ M=models/dna_r10.4.1_e8.2_400bps_sup@v5.0.0
 R=test/PGXXXX230339/reads_1k.blow5
 CMD=($BIN basecaller -x cuda:0 -C 128 -K "$READS" --debug-break 0 $M $R -o "$D/reads.fastq")
 ROCPROF=(/opt/rocm/bin/rocprofv3 --marker-trace --kernel-trace --memory-copy-trace -f csv pftrace
-         -d "$D/trace" -o slorado ${ROCPROF_EXTRA:-} --)
+         -d "$D/trace" -o slorado ${ROCPROF_EXTRA:-})
+[ "${PROF_HIP_TRACE:-1}" = 1 ] && ROCPROF+=(--hip-runtime-trace)
+ROCPROF+=(--)
+[ "${PROF_TRACE:-1}" = 0 ] && ROCPROF=()
 
 echo "profile: $D"
-echo "  ops: ${OPENFISH_NPU_OPS:-(none: iGPU only)}  zero-copy: ${OPENFISH_NPU_ZEROCOPY:-(off)}  reads: $READS"
+echo "  ops: ${OPENFISH_NPU_OPS:-(none: iGPU only)}  zero-copy: ${OPENFISH_NPU_ZEROCOPY:-(off)}  reads: $READS" \
+     "$([ "${PROF_TRACE:-1}" = 0 ] && echo ' (not profiled)')"
+/usr/bin/python3 -c "import time; print('realtime_ns', time.time_ns()); print('monotonic_ns', time.monotonic_ns())" > "$D/clocks.txt"
 START=$(date -Is)
 (while true; do
     echo "$(date +%s.%N) $(/opt/rocm/bin/rocm-smi --showpower --showuse 2>/dev/null | grep -oE "Power \(W\): [0-9.]+|use \(%\): [0-9]+" | tr "\n" " ")"
@@ -105,9 +116,12 @@ END=$(date -Is)
 echo "  exit $RC"
 
 if [ "${PROF_PFTRACE:-1}" = 0 ]; then rm -f "$D"/trace/*.pftrace; fi
-/usr/bin/python3 "$SLORADO/openfish/npu/test/profiler_tree_check.py" "$D/trace" "$D/stdout.log" > "$D/summary/tree_check.txt" 2>&1
-TREE=$?
-if [ "${PROF_GZIP:-1}" = 1 ]; then gzip -f "$D"/trace/*.csv; fi
+TREE=skipped
+if [ "${PROF_TRACE:-1}" != 0 ]; then
+    /usr/bin/python3 "$SLORADO/openfish/npu/test/profiler_tree_check.py" "$D/trace" "$D/stdout.log" > "$D/summary/tree_check.txt" 2>&1
+    TREE=$?
+    if [ "${PROF_GZIP:-1}" = 1 ]; then gzip -f "$D"/trace/*.csv; fi
+fi
 if [ -n "${PROF_REF_FASTQ:-}" ]; then
     /usr/bin/python3 "$SLORADO/openfish/npu/test/compare_fastq.py" "$PROF_REF_FASTQ" "$D/reads.fastq" > "$D/compare.txt" 2>&1
 fi
@@ -132,7 +146,8 @@ for line in open(f"{d}/power.log"):
 sizes = {f: os.path.getsize(f"{d}/trace/{f}") for f in sorted(os.listdir(f"{d}/trace"))}
 run = {
     "tag": e["TAG"], "start": e["START"], "end": e["END"], "exit_code": int(e["RC"]),
-    "tree_check": "pass" if e["TREE"] == "0" else "fail",
+    "profiled": e["TREE"] != "skipped",
+    "tree_check": {"0": "pass", "skipped": "skipped"}.get(e["TREE"], "fail"),
     "command": e["CMD"], "reads": int(e["READS"]),
     "binary": e["BIN"], "binary_sha256": hashlib.sha256(open(e["BIN"], "rb").read()).hexdigest()[:16],
     "binary_mtime": subprocess.run(["date", "-Is", "-r", e["BIN"]], capture_output=True, text=True).stdout.strip(),
@@ -150,5 +165,9 @@ print(f"  wall {run['wall_s']}  inference {run['inference_s']} s  peak RSS {run[
       f"mean {run['mean_power_w']} W  tree check {run['tree_check']}  trace {sum(sizes.values()) / 1e6:.0f} MB")
 EOF
 [ -f "$D/compare.txt" ] && grep -h "exact" "$D/compare.txt" | sed 's/^/  vs reference: /'
+if [ "$TREE" != skipped ] && [ "${PROF_SUMMARY:-1}" = 1 ]; then
+    /usr/bin/python3 "$SLORADO/openfish/npu/scripts/profile_summary.py" "$D" > "$D/summary/summary.log" 2>&1 \
+        && echo "  summary: $D/summary/report.html" || echo "  summary failed: $D/summary/summary.log"
+fi
 echo "  $D"
 exit $RC
