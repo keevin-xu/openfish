@@ -21,6 +21,10 @@ mkdir -p "$D/roctx" "$D/slorado"
 echo "output: $D"
 
 export LD_LIBRARY_PATH=/opt/rocm/lib
+# rocprofv3's tool library needs libhsa-amd-aqlprofile64.so.1 (package hsa-amd-aqlprofile, not installed system-wide);
+# the same package version unpacked under ~/tools with `apt-get download` + `dpkg -x` (no sudo)
+AQL=$(readlink -f ~/tools)/aqlprofile/root/opt/rocm-7.2.4/lib
+[ -e "$AQL/libhsa-amd-aqlprofile64.so.1" ] && export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$AQL
 ROCPROF="/opt/rocm/bin/rocprofv3 --marker-trace --kernel-trace --memory-copy-trace -f csv pftrace"
 
 # 1. roctx marker smoke
