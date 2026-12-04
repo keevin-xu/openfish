@@ -16,6 +16,7 @@ Prints counts and totals per range name. Exit 0 when all three checks pass.
 import collections
 import csv
 import glob
+import gzip
 import re
 import sys
 
@@ -57,10 +58,10 @@ def allowed(child, parent):
 
 
 def load_markers(d):
-    f = glob.glob(f"{d}/**/*marker_api_trace.csv", recursive=True)
+    f = glob.glob(f"{d}/**/*marker_api_trace.csv*", recursive=True)
     if not f:
-        sys.exit(f"no marker_api_trace.csv under {d}")
-    rows = list(csv.DictReader(open(f[0])))
+        sys.exit(f"no marker_api_trace.csv[.gz] under {d}")
+    rows = list(csv.DictReader(gzip.open(f[0], "rt") if f[0].endswith(".gz") else open(f[0])))
     return [(r["Thread_Id"], int(r["Start_Timestamp"]), int(r["End_Timestamp"]), r["Function"]) for r in rows]
 
 
