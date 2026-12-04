@@ -71,6 +71,16 @@ ifdef npu
 	CPPFLAGS += -DHAVE_NPU=1
 endif
 
+# Timeline markers for the custom profiler (include/openfish/trace.h): roctx ranges that rocprofv3 --marker-trace
+# records; rocm=1 builds only. Without trace=1 the markers compile to nothing.
+ifdef trace
+ifndef rocm
+$(error trace=1 needs rocm=1)
+endif
+	CPPFLAGS += -DOPENFISH_TRACE=1 -I $(ROCM_ROOT)/include
+	TRACE_LDFLAGS = -L$(ROCM_LIB) -lrocprofiler-sdk-roctx
+endif
+
 ifdef bench
 	CPPFLAGS += -DBENCH=1
 endif
@@ -83,7 +93,7 @@ endif
 .PHONY: clean distclean test
 
 $(BINARY): $(BUILD_DIR)/main.o $(STATICLIB)
-	$(CC) $(CFLAGS) $(BUILD_DIR)/main.o $(STATICLIB) $(LDFLAGS) $(CUDA_LDFLAGS) $(ROCM_LDFLAGS) $(NPU_LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(BUILD_DIR)/main.o $(STATICLIB) $(LDFLAGS) $(CUDA_LDFLAGS) $(ROCM_LDFLAGS) $(NPU_LDFLAGS) $(TRACE_LDFLAGS) -o $@
 
 $(STATICLIB): $(OBJ) $(GPU_LIB) $(NPU_OBJ)
 	cp $(GPU_LIB) $@
