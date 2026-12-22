@@ -7,9 +7,12 @@
 //   OPENFISH_NPU_OPS        comma list of ops to run on the NPU (default: none);
 //                           known: silu_mul, fc1, fc2, wqkv, out_proj, upsample, crf, rmsnorm, rope, conv,
 //                           residual (axpy), swish (silu), rms_qkv_rope (fused norm2 + next layer's wqkv + RoPE)
-//                           (GEMM ops share one loaded ELF per K x N shape, e.g. fc1 and crf)
+//                           (GEMM ops share one loaded ELF per folder and K x N shape, e.g. fc1 and crf)
 //   OPENFISH_NPU_ARTIFACTS  directory with silu_mul.json + its ELF
-//   OPENFISH_NPU_GEMM_ARTIFACTS  directory with gemm_k<K>_n<N>.json + ELFs (fc1/fc2)
+//   OPENFISH_NPU_GEMM_ARTIFACTS  directory with gemm_k<K>_n<N>.json + ELFs (all GEMM ops)
+//   OPENFISH_NPU_GEMM_ARTIFACTS_<OP>  the same for one GEMM op, overriding the above (op upper-cased: _FC1, _CONV,
+//                           _OUT_PROJ, ...), e.g. conv on native bf16 while the rest run bfp16w; pair it with
+//                           OPENFISH_NPU_GEMM_OUT_<OP> in slorado when the two folders' outputs differ (f32 / bf16)
 //   OPENFISH_NPU_THREADS    host threads for layout/bf16 conversion (default 8)
 //   NPU_LOCK                lock file taken with flock(LOCK_EX) for the process lifetime
 //                           (unless OPENFISH_NPU_NO_FLOCK=1); do not also wrap the
@@ -37,6 +40,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cerrno>
 #include <atomic>
@@ -340,7 +344,7 @@ struct gemm_kernel_t {
 std::mutex g_mutex;
 // Kernels are intentionally never freed: avoids XRT static-destruction order at exit.
 elementwise_kernel_t *g_silu_mul = nullptr;
-std::unordered_map<std::string, gemm_kernel_t *> g_gemm;  // keyed by "<K>x<N>"
+std::unordered_map<std::string, gemm_kernel_t *> g_gemm;  // keyed by "<artifact folder>|<K>x<N>"
 std::unordered_map<std::string, npu_stats_t> g_op_stats;   // per op name (node addresses are stable)
 std::vector<std::pair<std::string, const npu_stats_t *>> g_stats;
 int g_lock_fd = -1;
@@ -427,13 +431,29 @@ elementwise_kernel_t *load_silu_mul() {
     return k;
 }
 
-gemm_kernel_t *load_gemm(const std::string &op, uint64_t K, uint64_t N) {
-    TRACE_SCOPE("setup:load");
+// The GEMM artifact folder for an op: OPENFISH_NPU_GEMM_ARTIFACTS_<OP> if set, else OPENFISH_NPU_GEMM_ARTIFACTS
+// (caller holds g_mutex).
+std::string gemm_dir(const std::string &op) {
+    std::string var = "OPENFISH_NPU_GEMM_ARTIFACTS_";
+    for (char c : op) var += (char)std::toupper((unsigned char)c);
+    if (const char *e = std::getenv(var.c_str())) {
+        static std::unordered_map<std::string, bool> told;
+        if (!told[op]) {
+            fprintf(stderr, "[nn_npu] %s GEMMs from %s (%s)\n", op.c_str(), e, var.c_str());
+            told[op] = true;
+        }
+        return e;
+    }
     const char *dir = std::getenv("OPENFISH_NPU_GEMM_ARTIFACTS");
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_GEMM_ARTIFACTS is not set");
     }
-    const std::string manifest = std::string(dir) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json";
+    return dir;
+}
+
+gemm_kernel_t *load_gemm(const std::string &op, const std::string &dir, uint64_t K, uint64_t N) {
+    TRACE_SCOPE("setup:load");
+    const std::string manifest = dir + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json";
     const std::string json = read_file(manifest);
     const std::string method = manifest_field(json, "method");
     if (manifest_field(json, "format") != "elf" || (method != "fused-cast" && method != "f32-out" && method != "bfp16w")) {
@@ -555,12 +575,14 @@ int npu_op_enabled(const char *op) {
     return std::find(ops.begin(), ops.end(), op) != ops.end();
 }
 
-// The GEMM kernel for K x N, the op's stats and its resident weight bound as arg 1 (caller holds g_mutex).
+// The GEMM kernel for K x N from the op's artifact folder, the op's stats and its resident weight bound as arg 1
+// (caller holds g_mutex).
 static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t K, uint64_t N, npu_stats_t *&stats_out) {
-    const std::string key = std::to_string(K) + "x" + std::to_string(N);
+    const std::string dir = gemm_dir(op);
+    const std::string key = dir + "|" + std::to_string(K) + "x" + std::to_string(N);
     auto it = g_gemm.find(key);
     if (it == g_gemm.end()) {
-        it = g_gemm.emplace(key, load_gemm(op, K, N)).first;
+        it = g_gemm.emplace(key, load_gemm(op, dir, K, N)).first;
     }
     gemm_kernel_t &g = *it->second;
     auto st = g_op_stats.find(op);
