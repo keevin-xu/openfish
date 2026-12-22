@@ -1,4 +1,5 @@
-// Packs a raw float32 [N, K] weight file with src/npu_bfp16_pack.h and writes the packed bytes (see check_bfp16_pack.py).
+// Packs a raw float32 [N, K] weight file with src/npu_bfp16_pack.h (truncating mode, the example's) and writes the
+// packed bytes (see check_bfp16_pack.py).
 #include "../../src/npu_bfp16_pack.h"
 
 #include <cstdio>
@@ -17,7 +18,7 @@ int main(int argc, char **argv) {
     if (!f || fread(w.data(), 4, w.size(), f) != w.size()) return 1;
     fclose(f);
     std::vector<uint8_t> out((N / tn) * (K / tk) * npu_bfp16::tile_bytes(tn, tk));
-    npu_bfp16::pack_weight(w.data(), N, K, tn, tk, out.data(), 0, N / tn);
+    npu_bfp16::pack_weight(w.data(), N, K, tn, tk, out.data(), 0, N / tn, npu_bfp16::Rounding::kTruncate);
     f = fopen(argv[6], "wb");
     fwrite(out.data(), 1, out.size(), f);
     fclose(f);

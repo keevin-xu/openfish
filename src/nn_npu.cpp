@@ -577,7 +577,14 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
     auto t0 = clock_type::now();
     auto w = g.weights.find(weight);
     if (w == g.weights.end() && g.method == "bfp16w") {
-        // B[k, n] = weight[n, k].T rounded to bf16, then bfp16ebs8-packed (example pack_b_bfp16ebs8), resident
+        // B[k, n] = weight[n, k].T rounded to bf16, then bfp16ebs8-packed, resident. Mantissas round to nearest (C7);
+        // OPENFISH_NPU_BFP16_PACK=trunc packs like the example's pack_b_bfp16ebs8 (rounds toward -infinity).
+        static const npu_bfp16::Rounding mode = [] {
+            const char *e = std::getenv("OPENFISH_NPU_BFP16_PACK");
+            const bool trunc = e && std::string(e) == "trunc";
+            fprintf(stderr, "[nn_npu] bfp16 weight packing: %s\n", trunc ? "truncate (example)" : "round to nearest");
+            return trunc ? npu_bfp16::Rounding::kTruncate : npu_bfp16::Rounding::kNearest;
+        }();
         TRACE_SCOPE("setup:weights");
         std::vector<float> wr(K * N);
         parallel_for(K * N, g_threads, [&](uint64_t lo, uint64_t hi) {
@@ -587,7 +594,7 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
         xrt::bo bo_b = xrt::ext::bo(g.device, nb * (K / g.tile_k_l1) * npu_bfp16::tile_bytes(g.tile_n, g.tile_k_l1));
         uint8_t *b = bo_b.map<uint8_t *>();
         parallel_for(nb, std::min<int>(g_threads, (int)nb), [&](uint64_t lo, uint64_t hi) {
-            npu_bfp16::pack_weight(wr.data(), N, K, g.tile_n, g.tile_k_l1, b, lo, hi);
+            npu_bfp16::pack_weight(wr.data(), N, K, g.tile_n, g.tile_k_l1, b, lo, hi, mode);
         });
         bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         w = g.weights.emplace(weight, bo_b).first;
