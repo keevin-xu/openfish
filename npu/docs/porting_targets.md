@@ -41,10 +41,10 @@ wqkv, out_proj, upsample, crf, rmsnorm, rope, conv (im2col + GEMM).
 | C1 | **HAND-CODED EXTRA** | Keep intermediate results in NPU buffers between chained NPU ops (no host round trip). Pattern from upstream skill `opt-buffer-object-reuse` | host pack + copy 18.45 s; silu_mul pack alone 2.93 s | not started |
 | C2 | **HAND-CODED EXTRA** | Run iGPU and NPU at the same time: split each batch (~85% iGPU / 15% NPU), double-buffered async NPU launches | only route to beat the iGPU alone (9.8 s) | not started |
 | C3 | **HAND-CODED EXTRA** | Fewer, bigger NPU launches (batch q and k for RoPE, raise the 8192-row cap) | RoPE: 9,216 launches, 13.1 s | not started |
-| C4 | **HAND-CODED EXTRA** | Per-op GEMM build selection (native for conv, bfp16 elsewhere) | conv identity −0.019 (bfp16) vs −0.0012 (native) | not started |
+| C4 | **HAND-CODED EXTRA** | Per-op GEMM build selection (native for conv, bfp16 elsewhere) | conv identity −0.019 (bfp16) vs −0.0012 (native) | **done 12-22**: `OPENFISH_NPU_GEMM_ARTIFACTS_<OP>` + `OPENFISH_NPU_GEMM_OUT_<OP>` (kernels keyed by folder + shape, so conv and out_proj can differ at 512x512). Conv native + other GEMMs bfp16w, no rms_qkv_rope: 41.6 s inference, median −0.0079 vs iGPU (ledger R37) |
 | C5 | **HAND-CODED EXTRA** | Move remaining host packing (im2col, padding, silu split) into iGPU kernels | part of the 18.45 s host time | not started |
 | C6 | **HAND-CODED EXTRA** | Individual identity gates for RMSNorm and RoPE | both slotted in without gates; all-10 run fails identity | not started |
-| C7 | **HAND-CODED EXTRA** | Round-to-nearest bfp16ebs8 weight packer (the example's truncates) so `gemm_bfp16w` works for conv | A6 conv: no alignments; −1…−1.6% weight-sum shift | not started |
+| C7 | **HAND-CODED EXTRA** | Round-to-nearest bfp16ebs8 weight packer (the example's truncates) so `gemm_bfp16w` works for conv | A6 conv: no alignments; −1…−1.6% weight-sum shift | **done 12-22**: `src/npu_bfp16_pack.h` rounds to nearest (default; `OPENFISH_NPU_BFP16_PACK=trunc` = example), unbiased on SUP weights (`npu/test/check_bfp16_round.py`). Did not rescue conv: all 7 GEMMs on bfp16w −0.0234 (R34); conv native −0.0080 (R35) |
 | C8 | **HAND-CODED EXTRA** | Accurate bf16 SiLU for the conv stack (the example's tanh form flushes x < −6 to 0, ~10% bias on [−5, −2]) | A8: 11/50 reads align | not started |
 
 ## D. Ported but not working combined (bottom of the list; revisit after the C fix)
