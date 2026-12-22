@@ -41,7 +41,9 @@ SLORADO=~/slorado
 cd "$SLORADO"
 
 # nobody else on the NPU or running slorado
-if pgrep -f "[s]lorado-rocm|[r]ocprofv3|[r]un_1023" > /dev/null; then
+# a running slorado basecaller, rocprofv3 or run_1023 batch (match the processes themselves, not a shell command line
+# that merely mentions their names, e.g. the ssh command that starts this script with BIN=.../slorado-rocm-npu)
+if pgrep -f "^[^ ]*slorado[^ ]* basecaller |/rocprofv3 --|^bash [^ ]*run_1023" > /dev/null; then
     echo "busy: another slorado / rocprofv3 run is active"; exit 1
 fi
 if ! XILINX_XRT=/usr xrt-smi examine --report aie-partitions 2>&1 | grep -q "No hardware contexts running"; then
