@@ -3,12 +3,13 @@
 #   $ARTIFACTS_DIR/gemm_bfp16w/        the example's tiles, the original M per shape (incl. conv's shapes)
 #   $ARTIFACTS_DIR/gemm_bfp16w_tuned/  the default kernel set (npu/configs/default.env): the fastest passing setting per
 #                                      shape from bench/gemm_sweep.py 2026-12-23 (bench/gemm_sweep_results.md)
-# Usage: [SHAPES="M K N ..."] [TUNED=0] build_artifacts.sh      (TUNED=0 skips the tuned set)
+# Usage: [SHAPES="M K N ..." | SHAPES=none] [TUNED=0] build_artifacts.sh   (none: only the tuned set; TUNED=0: no tuned set)
 set -euo pipefail
 KDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHAPES="${SHAPES:-4096 512 4096 4096 2048 512 8192 512 1536 16384 512 512 8192 512 1024 32768 256 512 16384 768 512 16384 1280 512}"
 set -- $SHAPES
 shapes=("$@")
+[ "$SHAPES" = none ] && shapes=()
 for ((i = 0; i < ${#shapes[@]}; i += 3)); do
     python3 "$KDIR/build_artifact.py" --m "${shapes[i]}" --k "${shapes[i+1]}" --n "${shapes[i+2]}" \
         --out-dir "$ARTIFACTS_DIR/gemm_bfp16w"
