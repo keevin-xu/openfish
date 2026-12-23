@@ -202,6 +202,8 @@ def main():
     ap.add_argument("--stage", choices=["rows", "tiles"])
     ap.add_argument("--shapes", nargs="+", default=None)
     ap.add_argument("--m", nargs="+", default=[], help="tiles stage: shape=M (default: the current M)")
+    ap.add_argument("--points", nargs="+", default=[],
+                    help="hand-picked points instead of a stage: shape:M:tile_m,tile_n,tile_k_l1,tile_k_l2")
     ap.add_argument("--out", default=None, help="default ~/p0/gemm-sweep/<date>")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--timeout", type=int, default=900)
@@ -229,7 +231,11 @@ def main():
     out = Path(a.out or f"~/p0/gemm-sweep/{datetime.date.today().isoformat()}").expanduser()
     shapes = a.shapes or list(SHAPES)
     points = []
-    if a.stage == "rows":
+    if a.points:
+        for p in a.points:
+            s, m, t = p.split(":")
+            points.append((s, int(m), tuple(int(x) for x in t.split(","))))
+    elif a.stage == "rows":
         for s in shapes:
             K, N, m0 = SHAPES[s]
             for f in (1, 2, 4):
@@ -241,7 +247,7 @@ def main():
             for t in tile_candidates(K):
                 points.append((s, int(ms.get(s, m0)), t))
     else:
-        ap.error("--stage, --report or --assemble required")
+        ap.error("--stage, --points, --report or --assemble required")
     print(f"{len(points)} points -> {out}")
     run_points(out, points, a.iters, a.timeout)
     return 0
