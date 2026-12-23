@@ -18,11 +18,11 @@
 #
 # usage: profile_run.sh <tag>
 # Settings (environment; defaults in brackets):
-#   BIN                    binary [~/p0/bin/custom-profiler/slorado-rocm-npu-trace]
+#   NPU_CONFIG             settings file [openfish/npu/configs/default.env: the default NPU setup, see that file]
+#   BIN                    binary [the config's DEFAULT_BIN_TRACE, or DEFAULT_BIN with PROF_TRACE=0]
 #   READS                  -K reads [50]
-#   OPENFISH_NPU_OPS       ops on the NPU [the 12-op comb12 set]; set it empty for an iGPU-only profile
-#   OPENFISH_NPU_ZEROCOPY  [all]; empty for the copy path
-#   OPENFISH_NPU_GEMM_ARTIFACTS / OPENFISH_NPU_GEMM_OUT  [gemm_f32out_native / f32]
+#   OPENFISH_NPU_*         anything set in the environment overrides the config; OPENFISH_NPU_OPS= (empty) for an
+#                          iGPU-only run, OPENFISH_NPU_ZEROCOPY= (empty) for the copy path
 #   OPENFISH_PROF_DIR      output root [~/custom-profiling-logs]
 #   PROF_GZIP              gzip the CSVs after the run [1]
 #   PROF_PFTRACE           keep the Perfetto file [1]; 0 deletes it (the CSVs hold the same data)
@@ -81,17 +81,14 @@ fi
 D=$ROOT/$(date +%Y-%m-%d_%H%M%S)_$TAG
 mkdir -p "$D/trace" "$D/summary"
 
-BIN=${BIN:-$HOME/p0/bin/custom-profiler/slorado-rocm-npu-trace}
-READS=${READS:-50}
+NPU_CONFIG=${NPU_CONFIG:-$SLORADO/openfish/npu/configs/default.env}
 ART=$SLORADO/openfish/npu/artifacts
+source "$NPU_CONFIG"; export NPU_CONFIG
+if [ "${PROF_TRACE:-1}" = 0 ]; then BIN=${BIN:-$DEFAULT_BIN}; else BIN=${BIN:-$DEFAULT_BIN_TRACE}; fi
+READS=${READS:-50}
 export LD_LIBRARY_PATH=/opt/rocm/lib
 AQL=$(readlink -f ~/tools)/aqlprofile/root/opt/rocm-7.2.4/lib  # rocprofv3 dependency, unpacked without sudo (R27)
 [ -e "$AQL/libhsa-amd-aqlprofile64.so.1" ] && export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$AQL
-export NPU_LOCK=$HOME/.npu.lock OPENFISH_NPU_THREADS=${OPENFISH_NPU_THREADS:-16} OPENFISH_NPU_ARTIFACTS=${OPENFISH_NPU_ARTIFACTS:-$ART}
-export OPENFISH_NPU_OPS=${OPENFISH_NPU_OPS-fc1,fc2,silu_mul,wqkv,out_proj,upsample,crf,rmsnorm,rope,conv,residual,rms_qkv_rope}
-export OPENFISH_NPU_ZEROCOPY=${OPENFISH_NPU_ZEROCOPY-all}
-export OPENFISH_NPU_GEMM_ARTIFACTS=${OPENFISH_NPU_GEMM_ARTIFACTS:-$ART/gemm_f32out_native}
-export OPENFISH_NPU_GEMM_OUT=${OPENFISH_NPU_GEMM_OUT:-f32}
 
 M=models/dna_r10.4.1_e8.2_400bps_sup@v5.0.0
 R=test/PGXXXX230339/reads_1k.blow5
@@ -154,7 +151,7 @@ run = {
     "binary": e["BIN"], "binary_sha256": hashlib.sha256(open(e["BIN"], "rb").read()).hexdigest()[:16],
     "binary_mtime": subprocess.run(["date", "-Is", "-r", e["BIN"]], capture_output=True, text=True).stdout.strip(),
     "slorado_commit": git(e["SLORADO"]), "openfish_commit": git(e["SLORADO"] + "/openfish"),
-    "settings": {k: v for k, v in sorted(e.items()) if k.startswith("OPENFISH_") or k in ("NPU_LOCK",)},
+    "settings": {k: v for k, v in sorted(e.items()) if k.startswith("OPENFISH_") or k in ("NPU_LOCK", "NPU_CONFIG")},
     "wall_s": grab(r"Elapsed \(wall clock\) time \(h:mm:ss or m:ss\): (\S+)"),
     "peak_rss_kb": grab(r"Maximum resident set size \(kbytes\): (\d+)", int),
     "inference_s": grab(r"- inference: ([0-9.]+) sec", float),

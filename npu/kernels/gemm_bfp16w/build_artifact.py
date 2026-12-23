@@ -3,7 +3,8 @@
 into an ELF + gemm_k<K>_n<N>.json for nn_npu.cpp. Args (A_bf16[M,K], B_packed u8[N/tile_n, K/tile_k_l1, tile_bytes],
 C_bf16[M,N]); B is the weight block-quantized offline (8 K-contiguous values share one exponent, 8-bit mantissas),
 A stays bf16, accumulation is f32 in L1 and C is narrowed to bf16.
-Tiles: the example's llama q-proj lit (TILE_M 64, TILE_N 64, TILE_K_L1 128, TILE_K_L2 = K, herd 8x4).
+Tiles: default the example's llama q-proj lit (TILE_M 64, TILE_N 64, TILE_K_L1 128, TILE_K_L2 = K, herd 8x4); --tile-*
+override them (the tuned set from bench/gemm_sweep.py, see build_artifacts.sh).
 Backend settings: the example's common_kwargs, with output_format elf.
 """
 import argparse
@@ -23,13 +24,20 @@ ap.add_argument("--m", type=int, default=4096)
 ap.add_argument("--k", type=int, required=True)
 ap.add_argument("--n", type=int, required=True)
 ap.add_argument("--out-dir", required=True)
+ap.add_argument("--tile-m", type=int, default=64)
+ap.add_argument("--tile-n", type=int, default=64)
+ap.add_argument("--tile-k-l1", type=int, default=128)
+ap.add_argument("--tile-k-l2", type=int, default=None, help="default K")
 args = ap.parse_args()
 
-TILE = dict(tile_m=64, tile_k_l2=args.k, tile_k_l1=128, tile_n=64, herd_m=8, herd_n=4)
+TILE = dict(tile_m=args.tile_m, tile_k_l2=args.tile_k_l2 or args.k, tile_k_l1=args.tile_k_l1, tile_n=args.tile_n,
+            herd_m=8, herd_n=4)
 M, K, N = args.m, args.k, args.n
 assert K <= 2048, "tile_k_l2 = K is only exercised upstream up to K = 2048"
 
-build = KDIR / f"build_m{M}_k{K}_n{N}"
+default_tiles = (TILE["tile_m"], TILE["tile_n"], TILE["tile_k_l1"], TILE["tile_k_l2"]) == (64, 64, 128, K)
+build = KDIR / (f"build_m{M}_k{K}_n{N}" if default_tiles else
+                f"build_m{M}_k{K}_n{N}_tm{TILE['tile_m']}_tn{TILE['tile_n']}_k1{TILE['tile_k_l1']}_k2{TILE['tile_k_l2']}")
 subprocess.run(["make", "-s", "-C", str(KDIR), "compile-kernel", f"BUILD_DIR={build.name}",
                 f"TILE_M={TILE['tile_m']}", f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}"], check=True)
 os.chdir(build)
