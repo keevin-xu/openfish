@@ -66,3 +66,6 @@
   stale-output guard on: it turned a silent wrong-output bug into an obvious stall.
 - 2026-10-24: imported iGPU dma-bufs under 2 MiB lose NPU writes once two or more are bound to one kernel; round shared
   allocations to 2 MiB. Found by binding one argument at a time, then subsets, then sizes (zero_copy_rqr_test.cpp).
+- 2026-12-23: bf16_x_bfp16 GEMM: tile_k_l2 = K (the example's llama setting) is slow at K = 2048; tile_k_l2 512 is
+  1.5x faster for fc2. Tile limits on npu2: tile_m x tile_n above 64x64 or tile_k_l1 256 overflow the 64 KB L1;
+  tile_k_l1 64 with tile_k_l2 2048 exhausts the 24 BDs per channel.
