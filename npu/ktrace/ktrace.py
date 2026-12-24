@@ -315,6 +315,7 @@ def main():
     ap.add_argument("--out", default="~/custom-profiling-logs/ktrace")
     ap.add_argument("--report")
     ap.add_argument("--perfetto", help="(re)write <run dir>/perfetto.json (ktrace_perfetto.py; any kernel)")
+    ap.add_argument("--no-perfetto", action="store_true", help="skip the Perfetto timeline after the run")
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--dir")
     a = ap.parse_args()
@@ -349,9 +350,10 @@ def main():
             if f.exists():
                 subprocess.run(["gzip", "-f", str(f)] if t == "trace.json" else ["rm", "-f", str(f)])
     report(run)
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import ktrace_perfetto
-    ktrace_perfetto.write(run)
+    if not a.no_perfetto:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import ktrace_perfetto
+        ktrace_perfetto.write(run)
     print(f"\n{run}")
     return 0 if ok else 1
 
