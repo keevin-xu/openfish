@@ -23,6 +23,8 @@
 
 #include "zero.cc"
 
+#include "../common/ktrace.h"  // openfish: microkernel-profiler markers (upstream events kept by default)
+
 // Set rounding mode to convergent even for bf16 matmul accuracy.
 // Without this, BFP16 emulation uses floor rounding which introduces
 // a systematic negative bias (~-0.07 per K element).
@@ -30,7 +32,7 @@ constexpr aie::rounding_mode round_mode = aie::rounding_mode::conv_even;
 
 template <typename T_in, typename T_out, int rowA, int colA, int colB>
 static inline void matmul_scalar(T_in *a, T_in *b, T_out *c) {
-  event0();
+  KTRACE_BEGIN_KEEP(MATMUL);
   for (int row = 0; row < rowA; row++) {
     for (int col = 0; col < colB; col++) {
       T_out running_sum = 0;
@@ -40,7 +42,7 @@ static inline void matmul_scalar(T_in *a, T_in *b, T_out *c) {
       c[row * colB + col] += running_sum;
     }
   }
-  event1();
+  KTRACE_END_KEEP(MATMUL);
 }
 
 // colApad is the B k-block stride: >colA when B carries trailing k-blocks the
@@ -54,7 +56,7 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
 
   using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
 
-  event0();
+  KTRACE_BEGIN_KEEP(MATMUL);
 
   for (unsigned z = 0; z < rowA; z += 2)
     chess_prepare_for_pipelining chess_loop_range(2, ) {
@@ -85,6 +87,7 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
           MMUL C10(acc_C10);
           MMUL C11(acc_C11);
 
+          KTRACE_BEGIN(MM_KLOOP);
           for (unsigned i = 0; i < colA; ++i)
 #ifdef OPT_PERF_ENABLED
             chess_flatten_loop
@@ -108,6 +111,7 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
               C10.mac(A1, B0);
               C11.mac(A1, B1);
             }
+          KTRACE_END(MM_KLOOP);
 
           aie::store_v(pC1, C00.template to_vector<T_out>());
           pC1 += MMUL::size_C * rowA;
@@ -120,7 +124,7 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
         }
     }
 
-  event1();
+  KTRACE_END_KEEP(MATMUL);
 }
 
 // bf16 MatMul kernel with bf16 outputs using 8x8x8 shape.
@@ -268,7 +272,9 @@ combos(matmul_vectorized_c_func) combos(matmul_scalar_c_func)
 
     // Zero the f32 L1 C accumulator (one call before the K-loop).
     void SYM(zero_f32_mn)(float *c) {
+  KTRACE_BEGIN(ZERO);
   zero_vectorized<float, DIM_M, DIM_N, 32>(c);
+  KTRACE_END(ZERO);
 }
 
 // Add the bias carried in the B tile's trailing k-block to the f32 C
