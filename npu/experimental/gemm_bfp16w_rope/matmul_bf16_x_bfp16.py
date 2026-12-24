@@ -249,7 +249,7 @@ def build_module(
     B = air.tensor([N_div, K_div, tile_bytes], i8)
     if rope:
         assert lut_rows and lut_rows % (tile_m * herd_m) == 0 and m % lut_rows == 0
-        LUT = air.tensor([N_div // herd_n, lut_rows * tile_n], bf16)
+        LUT = air.tensor([N_div // herd_n * lut_rows * tile_n], bf16)  # flat [slab, lut_rows * tile_n]
     C = air.tensor([m, n // half], bf16)
 
     zero_acc = air.extern("zero_vectorized_f32_mn", link_with=KERNEL_OBJ_NAME)
@@ -301,10 +301,10 @@ def build_module(
                         # this block's rope table rows, one tile_m x tile_n slab per core row; loaded first so it
                         # arrives while the K loop runs
                         l2_lut = air.alloc([herd_m, tile_m * tile_n], bf16, scope=seg.private())
-                        lut0 = ((li * l2_m) % lut_rows) * tile_n
+                        lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
                         ops.load(
                             l2_lut,
-                            LUT[lj, lut0 : lut0 + l2_m * tile_n].reshape(herd_m, tile_m * tile_n),
+                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(herd_m, tile_m * tile_n),
                         )
 
                     with air.herd(

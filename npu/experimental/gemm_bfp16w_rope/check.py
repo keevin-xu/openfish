@@ -61,7 +61,7 @@ def gemm_lut(table, tm, tn, rope_cols=1024):
         tab = table if lj * tn * HERD_N < rope_cols else ident
         blk = tab.reshape(T // tm, tm // 8, 8, tn // 8, 8).transpose(0, 3, 1, 2, 4)
         slabs.append(np.ascontiguousarray(blk).reshape(-1))
-    return np.stack(slabs).astype(bfloat16)
+    return np.concatenate(slabs).astype(bfloat16)
 
 
 def compile_gemm(kdir, d, M, defs=""):
