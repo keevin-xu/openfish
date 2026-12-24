@@ -50,7 +50,7 @@ fc1 (gemm_bfp16w, 4096x512x4096, tiles 64/64/64/256, herd 4x4), per core per lau
 | marker macros | `npu/kernels/common/ktrace.h` |
 | markers | each kernel's `.cc` (table below) |
 | driver, checks | `npu/ktrace/` (`ktrace.py`, tests) |
-| summary | `npu/scripts/npu_trace_summary.py` (extended: region labels, combining runs) |
+| summary | `ktrace.py --report` (summary.md); `ktrace_perfetto.py` (perfetto.json: labelled spans per region build, kernel-neutral) |
 | outputs (server) | `~/custom-profiling-logs/ktrace/<date>_<kernel>_<op>_<region>/` (build, raw trace, parsed trace, result.json, summary) |
 | copies on the Mac | `npu-adapting/profiling-runs/` |
 
@@ -115,3 +115,12 @@ step 1 of the microkernel plan (branch npu-exp-microkernels, `experimental/READM
 crf, wqkv, out_proj, upsample: 7.2 s of NPU time in the default run) it should cut core time roughly in half
 (estimate). fc2 (K = 2048, k_l1 128) does more multiplying per tile, so its conversion share is smaller (not yet
 traced).
+
+### 2026-12-24 — Perfetto timeline (`ktrace_perfetto.py`)
+
+Written after every run (`perfetto.json` in the run folder) or rebuilt with `ktrace.py --perfetto <run dir>`. Reads
+only `result.json` + `trace.json.gz` per region folder, so it works for any kernel. One group per region build;
+4 core lanes with the marked spans named after the region; for the first core, vector-unit busy % (per 64 cycles),
+lock-request ticks and input-port spans; 200k cycles per build; 1 us on the axis = 1 NPU cycle. fc1: 0.8 MB.
+Copy with a reading guide: `npu-adapting/profiling-runs/2026-12-24_ktrace_fc1_bfp16w/` (on the Mac). One output tile
+at fc1 = ~40,300 cycles per core: zero 775, 8 matmul calls x ~1,660, conversion 24,840.
