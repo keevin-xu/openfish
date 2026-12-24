@@ -24,7 +24,8 @@ EPS = 1e-5
 
 
 def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
-    """stage (debug): "full"; "add" = out is k only; "norm_x" = rmsnorm(x) * w."""
+    """stage (debug): "full"; "add" = out is k only; "norm_x" = rmsnorm(x) * w; "rms_only" = norm_x without the y load
+    (= weighted_rms_norm with the weight in row 0 of YW)."""
     if N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
     if M % herd_x:
@@ -56,10 +57,10 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
                     for it in air.sequential(rows_per_tile):
                         r = it + tx * rows_per_tile
                         ops.load(xrow, X[r : r + 1, :])
-                        ops.load(yrow, YW[r + 1 : r + 2, :])
-
-                        row[:] = ops.fma(alpha, xrow[:], yrow[:])
-                        src = xrow if stage == "norm_x" else row
+                        if stage != "rms_only":
+                            ops.load(yrow, YW[r + 1 : r + 2, :])
+                            row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                        src = xrow if stage in ("norm_x", "rms_only") else row
                         if stage == "add":
                             out[:] = row[:]
                         else:
