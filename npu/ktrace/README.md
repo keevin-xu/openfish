@@ -209,3 +209,21 @@ copy, and this protocol:
    (fast) costs conv ~0.015 identity (R35). Options: conv on the iGPU, or a compensated bfp16 multiply (split each
    operand into a bfp16 high part + bfp16 remainder, 2-3 bfp16 MACs per product: still ~10x faster than native,
    accuracy to be measured first). Research; after steps 1-5.
+
+### 2026-12-24 — after steps 1 and 2 (branch npu-exp-microkernels; details in `experimental/*/NOTES.md`)
+
+- **Step 1 (vectorized conversion, `gemm_bfp16w_vconv`)**, fc1 re-traced
+  (`~/custom-profiling-logs/ktrace/2026-12-24_112212_gemm_bfp16w_vconv_fc1_all/`): conversion 24,840 -> 2,310 cycles
+  per tile (54.0% -> 9.8%). New fc1 breakdown: matmul 52.7% (K loop 33.9%, unchanged 66 cycles per K loop),
+  conversion 9.8%, zeroing 3.3%, **outside 34.3%** (was 16.2%), input port busy 33% (was 17%). Removing the
+  conversion exposed waiting for data, the same limit fc2 already had. GEMMs 1.47-1.63x (fc2 1.09x), output
+  bit-identical.
+- **Step 2 (conv padding, `gemm_bf16_convpad`)**: same native kernel built at the real K / N; conv's NPU kernel time
+  5.48 -> 1.21 s.
+- slorado 50 reads, basecalls identical to the default in every run: step 1 35.9 s, step 2 32.4 s, both **29.7 s**
+  (default 37.2 s).
+
+Updated reading for steps 3-4: both bfp16w shapes measured (fc1, fc2) are now limited by data delivery to the cores
+(34-38% of cycles waiting). Step 3 (re-trace) is answered for fc1; the next lever for the GEMMs is less data per
+multiply: bfp16 activations (step 4: A shrinks from 16 to 9 bytes per 8 values), or tiles that reuse each A tile over
+more output columns, before more work on the multiply loop itself.
