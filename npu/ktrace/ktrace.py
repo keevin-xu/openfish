@@ -62,6 +62,7 @@ def run_one(op, region, d, trace_size):
     # the Makefile's compile command, plus the region define
     cmd = subprocess.run(["make", "-s", "-n", "-C", str(KDIR), "compile-kernel", f"BUILD_DIR={build}", f"TILE_M={tm}",
                           f"TILE_N={tn}", f"TILE_K_L1={tk1}"], check=True, capture_output=True, text=True).stdout
+    cmd = cmd.replace("\\\n", " ")  # make -n prints backslash-newline continuations
     cmd = "\n".join(l for l in cmd.splitlines() if "clang++" in l)
     assert cmd.count("clang++") == 1, cmd
     if region != "NONE":
