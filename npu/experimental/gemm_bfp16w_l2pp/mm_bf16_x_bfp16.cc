@@ -13,7 +13,7 @@
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
-#include "../common/ktrace.h"  // openfish: microkernel-profiler markers (no-ops by default)
+#include "../../kernels/common/ktrace.h"  // openfish: microkernel-profiler markers (no-ops by default)
 
 #ifndef DIM_M
 #define DIM_M 64
