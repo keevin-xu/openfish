@@ -120,6 +120,8 @@ alongside the iGPU, which faster kernels help.
 |---|---|---|
 | gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | **promoted 12-24**: bit-identical, GEMMs 1.09-1.63x, slorado 37.2 -> 35.9 s |
 | gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **promoted 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical |
+| gemm_bfp16w_aonce | step 4 (microkernel part): convert each call's A tile to bfp16 once into an L1 scratch | **rejected 12-24**: bit-identical but 0.55-0.62x (the in-loop conversions were already hidden in VLIW slots) |
+| gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **win 12-24**: bit-identical, slorado 29.6 -> 25.0 s; not promoted |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -143,3 +145,11 @@ Rollback: the old kernel set is in `~/p0/artifacts-backup/2026-12-23/gemm_bfp16w
 `~/p0/bin/default-2026-12-23/`; the old conv set `artifacts/gemm_native/` is untouched. Restore those and set
 `OPENFISH_NPU_GEMM_ARTIFACTS_CONV=$ART/gemm_native OPENFISH_NPU_CONV_PAD_K=256 OPENFISH_NPU_CONV_PAD_N=512`.
 `artifacts/gemm_bfp16w/` (the non-tuned set, not used by the default) still holds ELFs built before the change.
+
+## Steps 4-6 from the 29.6 s default — 2026-12-24 (R44)
+
+| step | what was done | result |
+|---|---|---|
+| 4 bfp16 activations | microkernel part only: `gemm_bfp16w_aonce` (A converted once per call) | rejected: 0.55-0.62x, bit-identical. Packed activations from the producer (fewer bytes moved) not attempted: needs a bfp16 packer in front of every GEMM and a packed-A layout in the design; the traces point at the design's serial L2 loads (`for k2 in air.sequential`) as the likelier cause of the waiting |
+| 5 fused epilogues | fc1 + silu_mul: `gemm_bfp16w_silu` + nn_npu `out_n` + TxModel fused path | **25.0 s** (from 29.6), basecalls identical. wqkv + rope not done (needs the rope LUT as a second GEMM input) |
+| 6 conv's multiply | conv on the iGPU (`OPENFISH_NPU_OPS` without conv) instead of a new NPU multiply | **27.0 s** (from 29.6), conv stage 2.3 -> 0.19 s; basecalls differ (fp16 iGPU conv): median 0.971264 (default 0.968647, iGPU-only 0.978155), mean 0.9394 (0.9359). Compensated bfp16 not attempted: the conv inputs are not in the dumps, and the iGPU already does conv in 0.19 s |
