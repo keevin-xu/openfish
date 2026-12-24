@@ -8,6 +8,8 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 # microkernel (rope_halfsplit.cc -> rope.o, the half-split RoPE that
 # llama-3.2-1B links via external_kernels.py:compile_rope). No NPU1 path.
 BUILD_DIR := build_peano
+# rope_rows.cc for the openfish block-of-rows design (build_artifact.py --rows-per-dma)
+KERNEL_SRC ?= rope_halfsplit.cc
 
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 WARNING_FLAGS = -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body
@@ -30,7 +32,7 @@ all: run
 compile-kernel:
 	mkdir -p $(BUILD_DIR)
 	$(PEANO_INSTALL_DIR)/bin/clang++ ${PEANOWRAP2P_FLAGS} \
-		-c $(srcdir)/rope_halfsplit.cc -o $(BUILD_DIR)/rope.o
+		-c $(srcdir)/$(KERNEL_SRC) -o $(BUILD_DIR)/rope.o
 
 # Print the MLIR module (no kernel .o / NPU needed)
 print:
