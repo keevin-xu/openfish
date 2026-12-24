@@ -103,10 +103,12 @@ def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
                 @seg.body
                 def _():
                     for t in air.parallel(herd_x):
-                        xin.put(W[:], indices=[t])
+                        # the row puts depend on the weight put: two independent puts on one channel are not
+                        # ordered (without this, debug_stages copy_x showed weight and x rows interleaved)
+                        wtok = xin.put(W[:], indices=[t])
                         for it in air.sequential(rpt):
                             r = it + t * rpt
-                            xin.put(X[r : r + 1, :], indices=[t])
+                            xin.put(X[r : r + 1, :], indices=[t], dependency=wtok)
                     for t in air.parallel(herd_x):
                         for it in air.sequential(rpt):
                             r = it + t * rpt
