@@ -3,7 +3,8 @@
 layer-0 data from a CPU dump: norm1 and norm2 (x = L0_normX_residual, y = L0_normX_in, weight, deepnorm alpha;
 16 x 1024 = 16,384 rows of 512, bf16), 8192 rows per launch as in the artifacts.
 PASS = the fused output is bit-identical to axpy + rmsnorm for both norms. Also: correlation with the CPU fp32 dump
-(L0_normX_out) and the kernel time per 8192 rows (10 launches after 3 warm-ups).
+(L0_normX_out) and the kernel time per 8192 rows (10 launches after 3 warm-ups; the fused kernel runs 4096 rows per
+launch, see MF).
 
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
   OPENFISH_DUMP_DIR=~/p0/dump_sup16 flock -x -w 1800 $NPU_LOCK python3 experimental/add_rmsnorm/check.py
@@ -20,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NPU = HERE.parent.parent
 M, N, ALPHA = 8192, 512, 2.4494897
+MF = 4096  # fused kernel rows per launch: at 8192 a DMA repeat count is 511 (limit 255)
 NORMS = ["norm1", "norm2"]
 
 
@@ -86,14 +88,15 @@ def worker(kind, d, dump):
     else:
         sys.path.insert(0, str(HERE))
         from add_rmsnorm import build_module
-        calls = [(xb[b:b + M].reshape(-1), yb[b:b + M].reshape(-1), w, np.zeros(M * N, bfloat16))
-                 for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], M)]
-        outs, us = run(XRTBackend(instance_name="add_rmsnorm", **kw), build_module(M, N, ALPHA, herd_x=8), calls)
-        res = {"us_total": us}
+        calls = [(xb[b:b + MF].reshape(-1), yb[b:b + MF].reshape(-1), w, np.zeros(MF * N, bfloat16))
+                 for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
+        outs, us = run(XRTBackend(instance_name="add_rmsnorm", **kw), build_module(MF, N, ALPHA, herd_x=8), calls)
+        res = {"us_per_launch": us, "rows_per_launch": MF, "us_total": us * M / MF}  # us_total: per 8192 rows
     i = 0
+    mr = M if kind == "default" else MF
     for norm in NORMS:
-        n_l = ins[norm][0].shape[0] // M
-        o = np.concatenate([outs[i + j].reshape(M, N) for j in range(n_l)])
+        n_l = ins[norm][0].shape[0] // mr
+        o = np.concatenate([outs[i + j].reshape(mr, N) for j in range(n_l)])
         i += n_l
         np.save(d / f"{norm}.npy", o.view(np.uint16))
     (d / "ms.json").write_text(json.dumps(res))
