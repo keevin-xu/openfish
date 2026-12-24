@@ -14,6 +14,7 @@ npu/
 ├── test/check_reference_vs_dump.py   reference.py vs slorado CPU tensor dumps
 ├── test/run_all.py          one command, exit code: every check under test/
 ├── bench/                   npu-microbench outputs
+├── experimental/<name>/     microkernels under development (not built or loaded; see experimental/README.md)
 └── docs/development_progress/{progress,LESSONS,debug_log,phase_timing}.md  (append-only)
 ```
 
