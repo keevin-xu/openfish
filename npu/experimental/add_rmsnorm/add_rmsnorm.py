@@ -17,8 +17,9 @@ from air.api.types import bf16, f32
 EPS = 1e-5
 
 
-def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fma"):
-    """chunk > 0: the row loop as (rows_per_tile // chunk) x chunk nested loops (DMA repeat counts are limited to 255)."""
+def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fma", stage="full"):
+    """stage (debug): "full"; "add" = out is k only; "norm_x" = rmsnorm(x) * w (y loaded, unused).
+    chunk > 0: the row loop as (rows_per_tile // chunk) x chunk nested loops (DMA repeat counts are limited to 255)."""
     if N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
     if M % herd_x:
@@ -59,10 +60,13 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fm
                         else:  # debug: separate multiply and add
                             row[:] = alpha * xrow[:] + yrow[:]
 
-                        acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
-                        rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
-
-                        out[:] = row[:] * rstd[:] * weight[:]
+                        src = xrow if stage == "norm_x" else row
+                        if stage == "add":
+                            out[:] = row[:]
+                        else:
+                            acc[:] = ops.reduce_add(ops.cast(src[:] * src[:], f32))
+                            rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
+                            out[:] = src[:] * rstd[:] * weight[:]
 
                         ops.store(out, O[r : r + 1, :])
 
@@ -77,5 +81,5 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fm
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, chunk=0, form="fma", target="npu2"):
-    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk, form).build(target=target)
+def build_module(M, N, alpha, herd_x=8, chunk=0, form="fma", stage="full", target="npu2"):
+    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk, form, stage).build(target=target)
