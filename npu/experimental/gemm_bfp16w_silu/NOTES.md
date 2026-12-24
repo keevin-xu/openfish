@@ -24,3 +24,10 @@ Gates: `check.py` (bit-identical to default fc1 kernel + silu_mul kernel on real
     inference **25.00 s** (default 29.62), basecalls **50/50 identical**; ff stage 10.9 -> 6.1 s; fc1 kernel 3.14 s
     (was fc1 3.07 + silu_mul 2.68 s), silu_mul no longer runs; crf keeps the normal kernel (shared K x N, own folder).
 Not promoted. Remaining part of step 5: wqkv + rope (needs the rope LUT as a second GEMM input; not done).
+
+## 2026-12-24 — promoted (R45)
+Merged into `kernels/gemm_bfp16w/` as `--epilogue silu_mul` (the function under `#ifdef OPENFISH_EPILOGUE_SILU_MUL`);
+object and MLIR identical to this folder's. Default kernel `artifacts/gemm_bfp16w_silu/`, `configs/default.env` sets
+`OPENFISH_NPU_GEMM_ARTIFACTS_FC1`. Check run: basecalls 50/50 identical to R43, 26.73 s (conv iGPU wait +1.5 s vs R44,
+fused stages equal). This folder stays as the record; new work goes in `kernels/`.
+

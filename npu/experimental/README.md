@@ -121,7 +121,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | **promoted 12-24**: bit-identical, GEMMs 1.09-1.63x, slorado 37.2 -> 35.9 s |
 | gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **promoted 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical |
 | gemm_bfp16w_aonce | step 4 (microkernel part): convert each call's A tile to bfp16 once into an L1 scratch | **rejected 12-24**: bit-identical but 0.55-0.62x (the in-loop conversions were already hidden in VLIW slots) |
-| gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **win 12-24**: bit-identical, slorado 29.6 -> 25.0 s; not promoted |
+| gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **promoted 12-24 (R45)**: bit-identical, slorado 29.6 -> 25.0 s |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -153,3 +153,54 @@ Rollback: the old kernel set is in `~/p0/artifacts-backup/2026-12-23/gemm_bfp16w
 | 4 bfp16 activations | microkernel part only: `gemm_bfp16w_aonce` (A converted once per call) | rejected: 0.55-0.62x, bit-identical. Packed activations from the producer (fewer bytes moved) not attempted: needs a bfp16 packer in front of every GEMM and a packed-A layout in the design; the traces point at the design's serial L2 loads (`for k2 in air.sequential`) as the likelier cause of the waiting |
 | 5 fused epilogues | fc1 + silu_mul: `gemm_bfp16w_silu` + nn_npu `out_n` + TxModel fused path | **25.0 s** (from 29.6), basecalls identical. wqkv + rope not done (needs the rope LUT as a second GEMM input) |
 | 6 conv's multiply | conv on the iGPU (`OPENFISH_NPU_OPS` without conv) instead of a new NPU multiply | **27.0 s** (from 29.6), conv stage 2.3 -> 0.19 s; basecalls differ (fp16 iGPU conv): median 0.971264 (default 0.968647, iGPU-only 0.978155), mean 0.9394 (0.9359). Compensated bfp16 not attempted: the conv inputs are not in the dumps, and the iGPU already does conv in 0.19 s |
+
+## Promoted to the default — 2026-12-24 (step 5, fc1 + silu_mul; R45)
+
+Branch npu-exp-microkernels, slorado e34b41d / openfish d0fd3d1. Check run with nothing set
+(`~/custom-profiling-logs/2026-12-24_151217_default_check_r45/`): basecalls **50/50 identical** to the R43 default;
+inference 26.73 s. R44 measured the same binary and kernel at 25.00 s: every stage the change touches matches R44
+(ff 6.12 vs 6.11 s, fc1 kernel 3.14 vs 3.14 s), and the whole gap is conv's "host in" (2.29 vs 0.76 s, waiting on the
+iGPU at the start of the run, while another user's process was running). Treat 25.0 s as the default's number until
+a quiet re-run says otherwise.
+
+| what | where | before -> after |
+|---|---|---|
+| fused epilogue in the main kernel | `kernels/gemm_bfp16w/`: `build_module(..., epilogue="silu_mul")`, `f32_silu_mul_to_bf16_mn` under `#ifdef OPENFISH_EPILOGUE_SILU_MUL`, Makefile `KERNEL_DEFS`, `build_artifact.py --epilogue silu_mul` | the plain kernel's object and MLIR module are identical to before the change (compared on the server; ELFs are not byte-reproducible, two builds of the same source differ in ~50 bytes); the fused object and module are identical to `experimental/gemm_bfp16w_silu`'s |
+| fused fc1 kernel | `artifacts/gemm_bfp16w_silu/` (server; `build_artifacts.sh`, `SILU=0` skips it) | new folder, 1 ELF (512x4096, out_n 2048) |
+| default settings | `configs/default.env` | `OPENFISH_NPU_GEMM_ARTIFACTS_FC1=$ART/gemm_bfp16w_silu`; silu_mul stays in OPS (unused while fc1 is fused) |
+| default binaries rebuilt at slorado e34b41d | `~/p0/bin/default/` | rocm-npu 0268695c -> 344bbd36 (= the R44 exp-silu binary), trace 939b8ace, cpu 85ce70cb |
+
+Rollback: unset the fused kernel (`OPENFISH_NPU_GEMM_ARTIFACTS_FC1=` empty, or remove the line) and fc1 goes back to
+the tuned kernel and the separate silu_mul. The new binary runs the old path unchanged (R44: 29.92 s, identical).
+Old binaries: `~/p0/bin/default-2026-12-24-r43/`.
+
+
+## What is left after step 5 — 2026-12-24
+
+Where the 25.0 s goes (R44 / R45 stage timers and `[nn_npu]` stats; kernel = NPU time, host = in + out):
+
+| stage | s | inside |
+|---|---|---|
+| sdp_attn (iGPU) | 5.6 | mostly casts and elementwise on the iGPU (R31: attention math 0.48 s of 5.5); mask is a bidirectional window, registry FlashAttention is causal |
+| ff | 6.1 | fc1 + silu_mul fused 3.14 kernel, fc2 1.13 kernel, host ~1.8 |
+| rotary_emb | 3.8 | rope kernel 2.45 s in **9,216 launches** (0.27 ms each, 8,192 rows x 64), host 1.3 |
+| norm1 + norm2 | 3.5 | rmsnorm 1.34 + residual 0.73 kernel (1,152 launches each), host ~1.3 |
+| conv_stack | 2.3 | conv 1.21 kernel, host 0.8 (iGPU instead: 0.19 s, step 6) |
+| wqkv / out_proj / crf | 1.9 / 0.9 / 0.65 | bfp16w GEMMs |
+
+The GEMMs' multiply loop is close to done: 4 `vmac` in 6 bundles per K step, conversion vectorized, A-once rejected.
+What the GEMMs still lose is 34-38% of core cycles waiting for data, which is the design (L2 loads), not the
+microkernel. The rest of the NPU time is small ops that run many launches. Candidates, most promising first
+(savings are estimates, not measured):
+
+| # | change | kind | est. saving | notes |
+|---|---|---|---|---|
+| A | rope with more rows per launch (9,216 -> ~1,152 launches) | tiling, existing kernel | 1.5-2.5 s | cheapest; the kernel is launch-bound (0.27 ms for 0.5 M values) |
+| B | fused residual add + rmsnorm (`norm(x + a*r)` in one launch) | new small kernel | 1-1.5 s | residual op and its copies disappear; same rows-per-launch question as A |
+| C | GEMM design: overlap the next L2 load with the current K chunk's multiply | design (`.py`), our kernel | 1-1.5 s | targets the 34-38% waiting in fc1/fc2/wqkv/out_proj/crf (~6 s of kernel) |
+| D | wqkv + rope fused (rope as the wqkv epilogue, cos/sin table as a 2nd input) | epilogue, like step 5 | up to ~3 s | removes the rope op entirely; overlaps with A (do A first) |
+| E | fc2 reads bfp16 activations written by the fused fc1 epilogue | epilogue + bfp16 x bfp16 | 0.3-0.5 s | step 4b made cheap: fc2's producer is now our kernel; may stay bit-identical if the rounding matches |
+| F | conv on the iGPU | setting | ~2 s | decision (accuracy changes, op leaves the NPU); measured in step 6 |
+
+Not NPU kernel work but large: sdp_attn's iGPU casts (5.6 s) and running iGPU and NPU work at the same time (they
+never overlap today).
