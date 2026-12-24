@@ -8,3 +8,8 @@ TILE_K_L1 128, TILE_K_L2 = K, herd 8x4; output_format elf instead of xclbin) and
 `test/check_bfp16_pack.py`. Output is bf16 only (no f32 accumulator leaves the core).
 Numerics: A stays bf16; only the weights are block-quantized (8 K-contiguous values share an exponent, 8-bit
 signed mantissas). The registry `bfp16` GEMM build emulates bf16 MMUL with BFP16 for both operands.
+
+2026-12-24 (branch microkernel-profiler): `mm_bf16_x_bfp16.cc` gains `#include "../common/ktrace.h"` and
+`KTRACE_BEGIN/END` markers (regions MATMUL, MM_KLOOP, OUT_CONVERT, ZERO). They compile to nothing unless built with
+`-DOPENFISH_KTRACE=KT_<REGION>` (npu/ktrace/), so the default object file is unchanged (checked by
+`ktrace/check_untraced_identical.sh`).

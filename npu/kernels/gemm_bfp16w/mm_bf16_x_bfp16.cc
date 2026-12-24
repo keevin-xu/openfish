@@ -13,6 +13,8 @@
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
+#include "../common/ktrace.h"  // openfish: microkernel-profiler markers (no-ops by default)
+
 #ifndef DIM_M
 #define DIM_M 64
 #endif
@@ -64,6 +66,7 @@ static void matmul_vectorized_2x2_bfp16_bf16_f32(const bfloat16 *__restrict pA,
 
       // Indexed loads avoid VLD_x_pstm_nrm_imm_pseudo Peano backend bug at
       // small tiles; no perf impact at larger tiles.
+      KTRACE_BEGIN(MM_KLOOP);
       for (unsigned i = 0; i < colA; ++i) {
         A0 = aie::load_v<sizeA>(pA1 + i * sizeA);
         A1 = aie::load_v<sizeA>(pA2 + i * sizeA);
@@ -80,6 +83,7 @@ static void matmul_vectorized_2x2_bfp16_bf16_f32(const bfloat16 *__restrict pA,
         accC10 = mac_8x8_8x8T(accA1.to_vector<bfp16ebs8>(), B0, accC10);
         accC11 = mac_8x8_8x8T(accA1.to_vector<bfp16ebs8>(), B1, accC11);
       }
+      KTRACE_END(MM_KLOOP);
 
       aie::store_v(pC1, accC00.template to_vector<float>());
       aie::store_v(pC1 + sizeC, accC10.template to_vector<float>());
@@ -126,17 +130,25 @@ void matmul_bf16_x_bfp16_packed_f32(bfloat16 *pA, uint8_t *pB_bytes,
   static_assert(m % (2 * r) == 0, "DIM_M must be multiple of 16 (2x mmul m)");
   static_assert(n % (2 * t) == 0, "DIM_N must be multiple of 16 (2x mmul n)");
   static_assert(k % s == 0, "DIM_K must be multiple of 8 (mmul k)");
+  KTRACE_BEGIN(MATMUL);
   ::aie::set_rounding(round_mode);
   const bfp16ebs8 *pB = reinterpret_cast<const bfp16ebs8 *>(pB_bytes);
   matmul_vectorized_2x2_bfp16_bf16_f32<m / r, k / s, n / t, r, s, t>(pA, pB,
                                                                      pC);
+  KTRACE_END(MATMUL);
 }
 
-void zero_vectorized_f32_mn(float *pC) { zero_mn_f32_impl<DIM_M, DIM_N>(pC); }
+void zero_vectorized_f32_mn(float *pC) {
+  KTRACE_BEGIN(ZERO);
+  zero_mn_f32_impl<DIM_M, DIM_N>(pC);
+  KTRACE_END(ZERO);
+}
 
 void f32_to_bf16_mn(float *src, bfloat16 *dst) {
+  KTRACE_BEGIN(OUT_CONVERT);
   ::aie::set_rounding(round_mode);
   f32_to_bf16_mn_impl<DIM_M, DIM_N>(src, dst);
+  KTRACE_END(OUT_CONVERT);
 }
 
 } // extern "C"
