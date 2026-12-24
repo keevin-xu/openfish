@@ -751,6 +751,7 @@ namespace {
 struct kernel3_t {
     std::string name;
     uint64_t m = 0, n = 0, a = 0, b = 0, c = 0;
+    uint64_t lut_rows = 0;  // rope: the caller's LUT has lut_rows rows, repeated to fill b (manifest "lut_rows"); 0 = b
     xrt::device device;
     xrt::elf elf;
     xrt::hw_context ctx;
@@ -768,6 +769,7 @@ struct kernel3_t {
           a(std::stoull(manifest_field(json, "a"))),
           b(std::stoull(manifest_field(json, "b"))),
           c(std::stoull(manifest_field(json, "c"))),
+          lut_rows(json.find("\"lut_rows\"") == std::string::npos ? 0 : std::stoull(manifest_field(json, "lut_rows"))),
           device(0),
           elf(dir + "/" + manifest_field(json, "file")),
           ctx(device, elf),
@@ -793,6 +795,14 @@ kernel3_t &get_kernel3(const std::string &name) {
         return *it->second;
     }
     const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
+    // per-op folder (experiments): OPENFISH_NPU_ARTIFACTS_<OP>, OP = the kernel name up to '_' (ROPE, RMSNORM)
+    std::string op = name.substr(0, name.find('_'));
+    for (auto &ch : op) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    const char *op_dir = std::getenv(("OPENFISH_NPU_ARTIFACTS_" + op).c_str());
+    if (op_dir && *op_dir) {
+        fprintf(stderr, "[nn_npu] %s from %s (OPENFISH_NPU_ARTIFACTS_%s)\n", name.c_str(), op_dir, op.c_str());
+        dir = op_dir;
+    }
     if (!dir) {
         throw std::runtime_error("OPENFISH_NPU_ARTIFACTS is not set");
     }
@@ -821,8 +831,9 @@ void rows_upload_b(kernel3_t &k, npu_stats_t &stats, const float *bconst) {
     auto t0 = clock_type::now();
     if (k.b_key != bconst) {
         TRACE_SCOPE("setup:weights");  // every call for rmsnorm (each layer has its own norm weight)
+        const uint64_t period = k.lut_rows ? k.lut_rows * k.n : k.b;  // rope with lut_rows: repeat the caller's LUT
         parallel_for(k.b, g_threads, [&](uint64_t lo, uint64_t hi) {
-            for (uint64_t i = lo; i < hi; ++i) k.pb[i] = f32_to_bf16(bconst[i]);
+            for (uint64_t i = lo; i < hi; ++i) k.pb[i] = f32_to_bf16(bconst[i % period]);
         });
         k.bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         k.b_key = bconst;
@@ -893,9 +904,11 @@ static void rope_impl(const T *x, const float *lut, T *y, uint64_t rows, uint64_
     TRACE_SCOPE("npu:rope");
     try {
         kernel3_t &k = get_kernel3("rope_d" + std::to_string(head_dim));
-        if (k.n != head_dim || rows % k.m) {
-            throw std::runtime_error("rope: rows " + std::to_string(rows) + " not a multiple of compiled " +
-                                     std::to_string(k.m) + " (LUT repeats every m rows)");
+        // the LUT repeats every lut_rows rows (default: every m rows); launches start at multiples of m
+        const uint64_t period = k.lut_rows ? k.lut_rows : k.m;
+        if (k.n != head_dim || k.m % period || rows % period) {
+            throw std::runtime_error("rope: rows " + std::to_string(rows) + " not a multiple of the LUT period " +
+                                     std::to_string(period) + " (compiled m " + std::to_string(k.m) + ")");
         }
         run_rows(k, op_stats("rope"), x, y, rows, lut);
     } catch (const std::exception &e) {
@@ -1641,9 +1654,11 @@ void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint6
     TRACE_SCOPE("npu:rope");
     try {
         kernel3_t &k = get_kernel3("rope_d" + std::to_string(head_dim));
-        if (k.n != head_dim || rows % k.m) {
-            throw std::runtime_error("rope: rows " + std::to_string(rows) + " not a multiple of compiled " +
-                                     std::to_string(k.m) + " (LUT repeats every m rows)");
+        // the LUT repeats every lut_rows rows (default: every m rows); launches start at multiples of m
+        const uint64_t period = k.lut_rows ? k.lut_rows : k.m;
+        if (k.n != head_dim || k.m % period || rows % period) {
+            throw std::runtime_error("rope: rows " + std::to_string(rows) + " not a multiple of the LUT period " +
+                                     std::to_string(period) + " (compiled m " + std::to_string(k.m) + ")");
         }
         run_rows_dev(k, op_stats("rope"), dx, dy, rows, lut);
     } catch (const std::exception &e) {
