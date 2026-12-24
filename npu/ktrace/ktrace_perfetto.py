@@ -166,7 +166,7 @@ def write(run, window=200000, ncores=4, binw=64):
     ev, meta = build_events(run, window, ncores, binw)
     p = run / "perfetto.json"
     with open(p, "w") as f:
-        json.dump({"traceEvents": ev, "displayTimeUnit": "ns",
+        json.dump({"traceEvents": ev,
                    "otherData": {"source": "npu/ktrace/ktrace_perfetto.py", "time axis": "1 us = 1 NPU cycle",
                                  "window cycles per build": window, "cores per build": ncores, "runs": meta}},
                   f, separators=(",", ":"))
