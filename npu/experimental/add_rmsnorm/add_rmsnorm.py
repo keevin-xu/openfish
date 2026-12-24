@@ -73,7 +73,7 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
     return launch
 
 
-def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
+def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
     """v2 (2026-12-24): explicit channels, at most 2 input flows per core. Why: v1 has three L1 input transfers per core
     (weight once, x and y per row) and a core has 2 input DMA channels, so aircc made the channels packet-switched
     (`channel_type = "npu_dma_packet"` in placed.air.mlir), and that is what gave the wrong output (v1's one-load
@@ -128,10 +128,18 @@ def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
                             for it in air.sequential(rpt):
                                 xin.get(xrow, indices=[tx])
                                 yin.get(yrow, indices=[tx])
-                                row[:] = ops.fma(alpha, xrow[:], yrow[:])
-                                acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
-                                rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
-                                out[:] = row[:] * rstd[:] * weight[:]
+                                # debug stages: copy_x / copy_y / copy_w (out = that row), add (out = k), full
+                                if stage in ("copy_x", "copy_y", "copy_w"):
+                                    src = {"copy_x": xrow, "copy_y": yrow, "copy_w": weight}[stage]
+                                    out[:] = src[:]
+                                else:
+                                    row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                                    if stage == "add":
+                                        out[:] = row[:]
+                                    else:
+                                        acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                                        rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
+                                        out[:] = row[:] * rstd[:] * weight[:]
                                 oout.put(out, indices=[tx])
 
                     for t in air.parallel(herd_x):
@@ -145,6 +153,5 @@ def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
 def build_module(M, N, alpha, herd_x=8, stage="full", target="npu2", design="ch"):
     """design "ch" (default): build_launch_ch, args (X, Y, W, O). "v1": build_launch, args (X, YW = [w | y], O)."""
     if design == "ch":
-        assert stage == "full"
-        return build_launch_ch(M, N, alpha, bf16, 16, herd_x).build(target=target)
+        return build_launch_ch(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)
     return build_launch(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)
