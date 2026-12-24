@@ -123,7 +123,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_aonce | step 4 (microkernel part): convert each call's A tile to bfp16 once into an L1 scratch | **rejected 12-24**: bit-identical but 0.55-0.62x (the in-loop conversions were already hidden in VLIW slots) |
 | gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **promoted 12-24 (R45)**: bit-identical, slorado 29.6 -> 25.0 s |
 | rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **promoted 12-24 (R47)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.7 s |
-| add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **blocked 12-24**: wrong output with two per-row input loads per iteration (compiler / DSL data movement); also not faster as a kernel |
+| add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **works 12-24 (R49)**, kernel only: bit-identical to axpy + rmsnorm with x and y interleaved per row on one channel (the earlier wrong output was my design: 3 input flows per core > 2 channels); kernel time equal (1,463 vs 1,466 us / 8,192 rows); not in slorado yet |
 | gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
 
@@ -245,3 +245,14 @@ R46 measured that path with this binary at 25.06 s, identical. Old binaries: `~/
 | D wqkv + rope | `gemm_bfp16w_rope`: rope in the drain (default conversion, then the rope kernel's ops), LUT input per 256-column slab (identity for v), `check.py` vs default wqkv -> rope | **blocked**, never compiled: 4 layouts tried (per-row split, 4 slabs, reordered, pinned to columns 4-7 with a per-row branch). The wqkv design already uses 12 of 16 shim input channels and the LUT stream lands on a 9th logical shim tile; the pinned layout crashes aircc. Way on: the LUT as 64 extra K columns of A (details in `gemm_bfp16w_rope/NOTES.md`) |
 
 No slorado runs for C or D (nothing compiled to run). The default stays R47 (22.7 s).
+
+## B retried — 2026-12-24 (R49)
+
+The "blocked" verdict on B was wrong: the cause was the design, not the compiler. A core has 2 input DMA channels;
+v1 used 3 input transfers per core (weight, x, y) and aircc fell back to packet-switched channels, which gave the
+wrong output. Sending the weight ahead of x on x's channel (v2) fails differently: the core side lowers all gets of
+a channel into one repeating ring of buffer descriptors, so a one-off get cannot share a channel with per-row gets.
+v3 interleaves x and y per row ([x_row | y_row], one transfer) with the weight alone on the other channel:
+**bit-identical** to axpy + rmsnorm on real norm1 / norm2 data, kernel time equal (1,463 vs 1,466 us per 8,192
+rows). Details in `add_rmsnorm/NOTES.md`. Not integrated into slorado; the gain there would be the second op and its
+intermediate copies.

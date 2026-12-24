@@ -27,3 +27,26 @@ All in `~/p0/exp/add_rmsnorm/` (check/, debug/, compile_test/).
 Possible ways on (not tried): x and y interleaved row by row into one buffer on the iGPU (one input stream, [x0, y0,
 x1, y1, ...]); or a C++ microkernel with block DMAs as in rope_rows (fma + f32 reduction + rsqrt in C++: likely not
 bit-identical to the DSL rmsnorm, needs an accuracy measurement).
+
+## 2026-12-24 — retry: works, bit-identical (v3, `design="xy"`); the earlier "blocked" was my design
+Root cause of v1's wrong output, found by reading the compiled IR and a per-stage random-data test (`debug_stages.py`):
+1. v1 had **three** L1 input transfers per core (weight once, x and y per row; the weight as row 0 of y's tensor is
+   still a separate transfer), and a core has **2 input DMA channels**. aircc then made the channels packet-switched
+   (`channel_type = "npu_dma_packet"` in placed.air.mlir; the correct one-load stage stays circuit-switched). Not the
+   ping-pong pass: `--omit-pingpong L1` gives byte-identical aie.air.mlir.
+2. v2 (`design="ch"`: explicit channels, weight sent ahead of the x rows on x's channel, 2 flows per core): y exact,
+   x wrong: the core side lowers all gets of one channel into one repeating ring of buffer descriptors, so the one-off
+   weight get takes every third x row (out = x0, x1, x3, x4, x6 ...; copy_w right in exactly 16 rows = 2 per core). A
+   put dependency does not change it (the ordering problem is on the core side).
+3. v3 (`design="xy"`): x and y interleaved per row, XY [M, 2N] = [x_row | y_row], one transfer per row on one
+   channel; the weight alone on the other. Compiles circuit-switched; copy_x / copy_y / copy_w exact on all rows.
+   ops.fma does not take a row of the [2, N] buffer, so the halves are copied into row buffers first (exact).
+`check.py` (default design xy; `~/p0/exp/add_rmsnorm/check/2026-12-24_211232/`): norm1 and norm2 **bit-identical** to
+axpy + rmsnorm (0 of 8,388,608 values differ each; corr vs CPU 0.999976 / 0.999970, same as default). Kernel time per
+8,192 rows: fused 1,463 us (4,096 rows per launch) vs axpy 547 + rmsnorm 919 = 1,466 us: equal. So in slorado the gain
+would be the op and its intermediate k (one launch set and its copies instead of two), with the iGPU writing x and y
+interleaved (2-D copies) instead of two plain copies; not measured.
+Rule learned: per core at most 2 input flows, and a one-off transfer cannot share a core input channel with
+per-iteration transfers.
+Not done: slorado integration (nn_npu op + TxModel norm call site); blocks of rows per DMA (as rope_rows: would also
+lift the 4,096-row limit, which is a per-row-BD repeat count, and likely speed up the kernel itself).
