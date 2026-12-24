@@ -73,8 +73,9 @@ for these a trace still gives the automatic events per call. **rms_qkv_rope** is
 
 ## Steps
 
-1. `kernels/common/ktrace.h` + markers in gemm_bfp16w; check that untraced builds are byte-identical to today's ELFs
-   (gemm_bfp16w) and that the kernels still pass their harnesses.
+1. `kernels/common/ktrace.h` + markers in gemm_bfp16w; check that the untraced microkernel object (`.o`, or its
+   disassembly) is identical to today's and that the kernel still passes its harness. Not the whole ELF: two builds of
+   the same kernel already differ in 28-80 bytes (12-23).
 2. `ktrace.py` for gemm_bfp16w; first measurement: fc1 and fc2, `--region all`, plus the inner-loop disassembly.
    This is step 0 of the microkernel plan (`experimental/README.md` on branch npu-exp-microkernels).
 3. gemm_bf16 (conv), silu_mul, rope. For gemm_bf16 and rope, removing upstream's unconditional markers changes their
