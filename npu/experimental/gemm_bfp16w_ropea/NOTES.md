@@ -54,3 +54,9 @@ packing, epilogue manifest) + TxModel (skip rotary_emb when wqkv's manifest says
 6. Measure first (not promote): experiment binary at default settings (identical to R47 expected) and with the
    setting (50 reads, basecalls vs R47, rotary_emb / wqkv stage times, the strided copy's cost); promote only on the
    human's say, then rebuild ~/p0/bin/default and re-run default_check.
+
+## 2026-12-24 — promoted (R52)
+Merged into kernels/gemm_bfp16w (`--epilogue rope_a`), nn_npu + TxModel + hip 2-D copy as planned above; default.env
+`OPENFISH_NPU_GEMM_ARTIFACTS_WQKV`. Default check with nothing set (`2026-12-24_214228_default_check_r52`): 21.57 s
+(R47 22.73 s), basecalls 50/50 identical; rotary_emb 1.53 -> 0 s, wqkv stage 1.91 -> 2.22 s (kernel +0.16 s, the
+strided x copy +0.03 s). This folder stays as the record.

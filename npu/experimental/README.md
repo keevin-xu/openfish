@@ -126,7 +126,7 @@ alongside the iGPU, which faster kernels help.
 | add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **works 12-24 (R49)**, kernel only: bit-identical to axpy + rmsnorm with x and y interleaved per row on one channel (the earlier wrong output was my design: 3 input flows per core > 2 channels); kernel 1.18x faster at 8,192 rows per launch (1,231 vs ~1,450 us / 8,192 rows); blocks of rows per transfer slower (1,313 us at 4) or do not fit; not in slorado yet |
 | gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
-| gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **works 12-24 (R51)**, kernel only: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); 4.59 vs 5.69 ms per 16,384 rows (1.24x); no new streams; not in slorado yet |
+| gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **promoted 12-24 (R52)**: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); kernel 1.24x vs wqkv + rope; slorado 22.7 -> 21.6 s, basecalls identical |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -274,3 +274,24 @@ Streams and shim allocations are the default wqkv's. An odd K-step count overflo
 A / B tile), hence the skip step. Result: **bit-identical** to wqkv -> rope on real data with the rope rounding at
 floor, 4.59 ms vs 5.69 ms per 16,384 rows (1.24x). Projected in slorado ~1.0-1.2 s (rotary_emb's 1.53 s, minus wqkv
 +17% and a strided x copy), unmeasured; not integrated.
+
+## Promoted to the default — 2026-12-24 (D, wqkv + rope; R52)
+
+Branch npu-exp-microkernels, slorado 16920aa / openfish 235574c. Check run with nothing set
+(`~/custom-profiling-logs/2026-12-24_214228_default_check_r52/`): basecalls **50/50 identical** to R47; inference
+**21.57 s** (R47 22.73 s), wall 22.37 s. rotary_emb 1.530 -> 0.000 s; the wqkv stage ("mm") 1.914 -> 2.220 s
+(kernel 1.027 -> 1.190 s, host in 0.355 -> 0.382 s: the strided copy of x into A' costs ~0.03 s). Peak RAM 1.49 ->
+1.70 GB (not explained; the new host buffers are tens of MB).
+
+| what | where | before -> after |
+|---|---|---|
+| rope epilogue in the main kernel | `kernels/gemm_bfp16w`: `build_module(..., epilogue="rope_a")`, `matmul_bf16_x_bfp16_lut_f32` + `f32_rope_to_bf16_mn` under `#ifdef OPENFISH_EPILOGUE_ROPE_A`, `build_artifact.py --epilogue rope_a` (kernel K = K + 128, manifest k_ext / lut_rows / rope_cols) | plain wqkv kernel's object and air.mlir identical to before (server); the rope_a object identical to the experiment's |
+| fused wqkv kernel | `artifacts/gemm_bfp16w_ropea/` (server; `build_artifacts.sh`, `ROPEA=0` skips it) | new folder, 1 ELF (m 32,768, tiles 64/64/64/128; 04d20e0e) |
+| nn_npu | weights packed at k_ext with the marked chunks (1 rotate / 2 plain / 3 skip); A' shared buffer [m, 640] with the table columns written once; x rows by `hip_copy_2d_async`; `npu_gemm_rope_rows` / `npu_gemm_set_rope_table` (openfish_ C API) | default path unchanged without the manifest |
+| iGPU helpers | `nn_hip.c`: `hip_copy_2d_async`, `hip_memset_2d_async` | new |
+| TxModel | `npu_wqkv_rope_fused` (HAVE_NPU): hands nn_npu SUP's [T, 64] table, sets `qkv_rotated` (rotary_emb skipped) | |
+| default settings | `configs/default.env` | `OPENFISH_NPU_GEMM_ARTIFACTS_WQKV=$ART/gemm_bfp16w_ropea`; rope stays in OPS (unused while wqkv is fused) |
+| default binaries rebuilt at slorado 16920aa | `~/p0/bin/default/` | rocm-npu de2c04e0 -> 801f58b8, trace c68dc862, cpu aff6fe78 |
+
+Rollback: `OPENFISH_NPU_GEMM_ARTIFACTS_WQKV=` (empty) or remove the line: wqkv goes back to the tuned kernel and rope
+runs again. Old binaries: `~/p0/bin/default-2026-12-24-r47/`.
