@@ -107,15 +107,22 @@ def run_one(op, region, d, trace_size):
 
 
 def disasm(obj, d):
-    """Instruction mix of the matmul microkernel function (Peano llvm-objdump)."""
+    """Instruction mix of the microkernel functions (Peano llvm-objdump); the listing goes to disasm.txt."""
     od = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin" / "llvm-objdump"
     txt = subprocess.run([str(od), "-d", "--no-show-raw-insn", str(obj)], capture_output=True, text=True).stdout
     (d / "disasm.txt").write_text(txt)
+    return disasm_counts(txt)
+
+
+def disasm_counts(txt):
     funcs, cur = collections.defaultdict(list), None
     for line in txt.splitlines():
+        if line.startswith("Disassembly of section"):
+            cur = None
         m = re.match(r"^[0-9a-f]+ <(.+)>:", line)
         if m:
-            cur = m.group(1)
+            if not m.group(1).startswith("."):  # .LBB / .L_LEnd labels are blocks inside the current function
+                cur = m.group(1)
             continue
         if cur and re.match(r"^\s+[0-9a-f]+:", line):
             body = line.split(":", 1)[1].strip()
@@ -126,7 +133,7 @@ def disasm(obj, d):
         for i in ins:
             for part in re.split(r";|\|\|", i):  # VLIW bundles: several slots per line
                 w = part.strip().split()
-                if w:
+                if w and not w[0].startswith("nop"):
                     mn[w[0]] += 1
         out[f] = dict(bundles=len(ins), mnemonics=dict(mn.most_common(40)))
     return out
@@ -183,7 +190,7 @@ def analyze(path, man):
             r.update(spans=len(spans), region_pct=100 * t_in / win, median_cycles=statistics.median(durs),
                      p10_cycles=pct(durs, 10), p90_cycles=pct(durs, 90), median_gap_cycles=statistics.median(gaps) if gaps else 0,
                      vector_active_in_region_pct=100 * overlap(vec, spans) / t_in,
-                     vector_instr_in_region=count_in(sorted(b for b, _ in vec), spans) / len(spans),
+                     vector_bursts_in_region=count_in(sorted(b for b, _ in vec), spans) / len(spans),
                      mac_instr_per_matmul_call=tm * tn * tk1 // 512, mac_instr_per_kloop=4 * (tk1 // 8))
         cores[names.get(pid, str(pid))] = r
     return cores
@@ -248,7 +255,7 @@ def report(run):
          f"{tm}/{tn}/{tk1}/{any_r['tile_k_l2']}; traced at herd {any_r['herd']} (production 8x4). One build + one launch per "
          "region; numbers are means over the traced cores of each core's steady-state window (first to last marked "
          "span; NONE: first to last lock request). NPU clock cycles.", "",
-         "| region | output | cores | share of core cycles | calls per core (traced) | median cycles / call | p10-p90 | vector-active inside | vector instr / call | lock req per 100k cycles | input port busy |",
+         "| region | output | cores | share of core cycles | calls per core (traced) | median cycles / call | p10-p90 | vector-active inside | vector-active bursts / call | lock req per 100k cycles | input port busy |",
          "|---|---|---|---|---|---|---|---|---|---|---|"]
     for reg in ["NONE"] + REGIONS:
         r = res.get(reg)
@@ -259,7 +266,7 @@ def report(run):
         L.append(f"| {reg} | {r['output_check']} | {len(cs)} | "
                  + (f"{mean(withs, 'region_pct'):.1f}% | {mean(withs, 'spans'):.0f} | {mean(withs, 'median_cycles'):,.0f} | "
                     f"{mean(withs, 'p10_cycles'):,.0f}-{mean(withs, 'p90_cycles'):,.0f} | {mean(withs, 'vector_active_in_region_pct'):.1f}% | "
-                    f"{mean(withs, 'vector_instr_in_region'):,.0f} | " if withs else "— | — | — | — | — | — | ")
+                    f"{mean(withs, 'vector_bursts_in_region'):,.0f} | " if withs else "— | — | — | — | — | — | ")
                  + f"{mean(cs, 'lock_requests_per_100k'):.1f} | {mean(cs, 'input_port_busy_pct'):.1f}% |")
     L.append("")
     g = {k: res[k] for k in REGIONS if k in res}
@@ -287,10 +294,11 @@ def report(run):
           f"({med('OUT_CONVERT') / (tm * tn):.2f} cycles per value); zeroing {med('ZERO'):,.0f} cycles", "",
           "Consistency: lock requests per 100k cycles should match across builds (same kernel and data; the markers "
           "add one instruction each). See the table.", ""]
-    dis = res.get("NONE", {}).get("disasm", {})
+    none = run / "none" / "disasm.txt"
+    dis = disasm_counts(none.read_text()) if none.exists() else {}
     for f, v in dis.items():
-        if "matmul_bf16_x_bfp16_packed_f32" in f:
-            L += [f"## Disassembly: `{f}`", "", f"{v['bundles']} instruction bundles; mnemonics (all slots):", "",
+        if f in ("matmul_bf16_x_bfp16_packed_f32", "f32_to_bf16_mn", "zero_vectorized_f32_mn"):
+            L += [f"## Disassembly: `{f}`", "", f"{v['bundles']} instruction bundles (VLIW: one line = one cycle when it issues); instructions per kind, all slots, nops left out:", "",
                   "| mnemonic | count |", "|---|---|"]
             L += [f"| {k} | {n} |" for k, n in v["mnemonics"].items()]
             L.append("")
