@@ -17,8 +17,9 @@ from air.api.types import bf16, f32
 EPS = 1e-5
 
 
-def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fma", stage="full"):
-    """stage (debug): "full"; "add" = out is k only; "norm_x" = rmsnorm(x) * w (y loaded, unused).
+def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fma", stage="full", w_l2=True):
+    """w_l2: load the weight through L2 (see below).
+    stage (debug): "full"; "add" = out is k only; "norm_x" = rmsnorm(x) * w (y loaded, unused).
     chunk > 0: the row loop as (rows_per_tile // chunk) x chunk nested loops (DMA repeat counts are limited to 255)."""
     if N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
@@ -37,49 +38,59 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fm
 
         @launch.body
         def _():
-            with air.herd([range(herd_x)], name="herd_0", shape=(herd_x,)) as herd:
+            with air.segment(name="add_rmsnorm_seg") as seg:
 
-                @herd.body
-                def _(tx):
-                    xrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
-                    yrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
-                    row = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
-                    out = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
-                    weight = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
-                    acc = air.alloc([1, 1], f32, scope=herd.private(), vector=vector)
-                    rstd = air.alloc([1, 1], dtype, scope=herd.private(), vector=vector)
+                @seg.body
+                def _():
+                    # The weight goes through the memory tile (L2): each column's shim has 2 input DMA channels, and
+                    # x, y and the weight straight from DDR would need 3 per core (debug 12-24: wrong output, no error).
+                    l2_w = air.alloc([N], dtype, scope=seg.private())
+                    if w_l2:
+                        ops.load(l2_w, W[:])
 
-                    ops.load(weight, W[:])
+                    with air.herd([range(herd_x)], name="herd_0", shape=(herd_x,)) as herd:
 
-                    def row_body(r):
-                        ops.load(xrow, X[r : r + 1, :])
-                        ops.load(yrow, Y[r : r + 1, :])
+                        @herd.body
+                        def _(tx):
+                            xrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            yrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            row = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            out = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            weight = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            acc = air.alloc([1, 1], f32, scope=herd.private(), vector=vector)
+                            rstd = air.alloc([1, 1], dtype, scope=herd.private(), vector=vector)
 
-                        if form == "fma":
-                            row[:] = ops.fma(alpha, xrow[:], yrow[:])
-                        else:  # debug: separate multiply and add
-                            row[:] = alpha * xrow[:] + yrow[:]
+                            ops.load(weight, l2_w[:] if w_l2 else W[:])
 
-                        src = xrow if stage == "norm_x" else row
-                        if stage == "add":
-                            out[:] = row[:]
-                        else:
-                            acc[:] = ops.reduce_add(ops.cast(src[:] * src[:], f32))
-                            rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
-                            out[:] = src[:] * rstd[:] * weight[:]
+                            def row_body(r):
+                                ops.load(xrow, X[r : r + 1, :])
+                                ops.load(yrow, Y[r : r + 1, :])
 
-                        ops.store(out, O[r : r + 1, :])
+                                if form == "fma":
+                                    row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                                else:  # debug: separate multiply and add
+                                    row[:] = alpha * xrow[:] + yrow[:]
 
-                    if chunk:
-                        for c in air.sequential(rows_per_tile // chunk):
-                            for it in air.sequential(chunk):
-                                row_body(it + c * chunk + tx * rows_per_tile)
-                    else:
-                        for it in air.sequential(rows_per_tile):
-                            row_body(it + tx * rows_per_tile)
+                                src = xrow if stage == "norm_x" else row
+                                if stage == "add":
+                                    out[:] = row[:]
+                                else:
+                                    acc[:] = ops.reduce_add(ops.cast(src[:] * src[:], f32))
+                                    rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
+                                    out[:] = src[:] * rstd[:] * weight[:]
+
+                                ops.store(out, O[r : r + 1, :])
+
+                            if chunk:
+                                for c in air.sequential(rows_per_tile // chunk):
+                                    for it in air.sequential(chunk):
+                                        row_body(it + c * chunk + tx * rows_per_tile)
+                            else:
+                                for it in air.sequential(rows_per_tile):
+                                    row_body(it + tx * rows_per_tile)
 
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, chunk=0, form="fma", stage="full", target="npu2"):
-    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk, form, stage).build(target=target)
+def build_module(M, N, alpha, herd_x=8, chunk=0, form="fma", stage="full", w_l2=True, target="npu2"):
+    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk, form, stage, w_l2).build(target=target)
