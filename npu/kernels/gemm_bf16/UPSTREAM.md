@@ -12,3 +12,8 @@ Registry: `kernel_registry/details/GEMM_bf16_in_bf16_out.md`. `C[M,N] = A[M,K] @
 Legality: M % (tile_m*herd_m) == 0, K % tile_k_l2 == 0, N % (tile_n*herd_n) == 0 (NOT asserted: silent corruption).
 
 Run with a private runner lock: `TMPDIR=~/.npu-tmp flock -x -w 1800 $NPU_LOCK make run M=.. K=.. N=.. TILE_M=..`.
+
+2026-12-24 (branch microkernel-profiler): `mm_aie2p.cc` gains `#include "../common/ktrace.h"`; upstream's
+unconditional `event0()/event1()` around the matmul become `KTRACE_BEGIN_KEEP/END_KEEP(MATMUL)` (default builds still
+emit exactly upstream's events), plus `KTRACE_BEGIN/END` regions MM_KLOOP (the K loop) and ZERO (`zero_f32_mn`), which
+compile to nothing by default. Checked by `ktrace/check_untraced_identical.sh` (KERNEL=gemm_bf16).

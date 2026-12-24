@@ -27,3 +27,14 @@
 #define KTRACE_BEGIN(R) do {} while (0)
 #define KTRACE_END(R) do {} while (0)
 #endif
+
+// For kernels whose upstream code already calls event0() / event1() unconditionally (mlir-air's mm_aie2p.cc): default
+// builds keep upstream's call, so they stay byte-identical to upstream; ktrace builds (OPENFISH_KTRACE defined) use
+// the region logic instead, so only the selected region fires.
+#if defined(OPENFISH_KTRACE)
+#define KTRACE_BEGIN_KEEP(R) KTRACE_BEGIN(R)
+#define KTRACE_END_KEEP(R) KTRACE_END(R)
+#else
+#define KTRACE_BEGIN_KEEP(R) event0()
+#define KTRACE_END_KEEP(R) event1()
+#endif
