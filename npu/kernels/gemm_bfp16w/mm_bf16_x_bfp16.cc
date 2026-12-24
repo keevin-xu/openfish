@@ -145,6 +145,56 @@ void zero_vectorized_f32_mn(float *pC) {
   KTRACE_END(ZERO);
 }
 
+#ifdef OPENFISH_EPILOGUE_SILU_MUL
+// openfish: fc1 + silu_mul epilogue (from experimental/gemm_bfp16w_silu, promoted 2026-12-24). Compiled only with
+// -DOPENFISH_EPILOGUE_SILU_MUL (build_artifact.py --epilogue silu_mul), so the plain kernel's object is unchanged. The host interleaves fc1's weight rows so that each
+// DIM_N-wide output tile is [y (DIM_N/2 columns) | the matching gate (DIM_N/2)]; the accumulator layout is
+// [n_b][m_b][r][t] (column blocks outermost), so y is the first half of the tile in memory and gate the second.
+// out = silu(gate) * y, DIM_N/2 columns, computed with the same steps as the separate path:
+//   1. fp32 -> bf16 for y and gate under conv_even (= f32_to_bf16_mn, the fc1 kernel's output today);
+//   2. kernels/silu_mul/silu_and_mul.cc's bf16 math, under the rounding mode that kernel runs with (SILU_ROUNDING).
+#ifndef SILU_ROUNDING
+#define SILU_ROUNDING aie::rounding_mode::floor
+#endif
+void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
+  KTRACE_BEGIN(OUT_CONVERT);
+  constexpr unsigned VW = 16;
+  constexpr unsigned HALF = DIM_M * DIM_N / 2;
+  static_assert((DIM_N / 2) % 8 == 0 && HALF % VW == 0, "DIM_N/2 must be whole 8-column blocks");
+  // 1. y -> dst (bf16); gate -> bf16 in place over the gate half of src (each write lands behind its read)
+  ::aie::set_rounding(round_mode);
+  bfloat16 *__restrict gb = reinterpret_cast<bfloat16 *>(src + HALF);
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::accum<accfloat, VW> a;
+    a.from_vector(aie::load_v<VW>(src + i));
+    aie::store_v(dst + i, a.template to_vector<bfloat16>());
+  }
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::accum<accfloat, VW> a;
+    a.from_vector(aie::load_v<VW>(src + HALF + i));
+    aie::store_v(gb + i, a.template to_vector<bfloat16>());
+  }
+  // 2. silu_and_mul_bf16 (kernels/silu_mul/silu_and_mul.cc), gate = gb, up = y = dst, in place into dst
+  ::aie::set_rounding(SILU_ROUNDING);
+  aie::vector<bfloat16, VW> half_vec = aie::broadcast<bfloat16, VW>((bfloat16)0.5f);
+  aie::vector<bfloat16, VW> one_vec = aie::broadcast<bfloat16, VW>((bfloat16)1.0f);
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::vector<bfloat16, VW> g = aie::load_v<VW>(gb + i);
+    aie::vector<bfloat16, VW> u = aie::load_v<VW>(dst + i);
+    aie::vector<bfloat16, VW> g_half = aie::mul(g, half_vec);
+    aie::accum<accfloat, VW> tanh_in;
+    tanh_in.from_vector(g_half);
+    aie::vector<bfloat16, VW> tanh_val = aie::tanh<bfloat16>(tanh_in.to_vector<float>());
+    aie::vector<bfloat16, VW> one_plus_tanh = aie::add(one_vec, tanh_val);
+    aie::vector<bfloat16, VW> sigmoid = aie::mul(half_vec, one_plus_tanh);
+    aie::vector<bfloat16, VW> silu = aie::mul(g, sigmoid);
+    aie::vector<bfloat16, VW> result = aie::mul(silu, u);
+    aie::store_v(dst + i, result);
+  }
+  KTRACE_END(OUT_CONVERT);
+}
+#endif // OPENFISH_EPILOGUE_SILU_MUL
+
 void f32_to_bf16_mn(float *src, bfloat16 *dst) {
   KTRACE_BEGIN(OUT_CONVERT);
   ::aie::set_rounding(round_mode);

@@ -208,8 +208,14 @@ def build_module(
     tile_n,
     herd_m,
     herd_n,
+    epilogue=None,
 ):
-    """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator."""
+    """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
+
+    openfish: epilogue="silu_mul" (fc1 + silu_mul, from experimental/gemm_bfp16w_silu): each tile_n-wide output
+    tile holds [y | gate] (the host interleaves fc1's weight rows per tile_n // 2), the drain herd writes
+    silu(gate) * y, and C has n // 2 columns. None = the upstream kernel, unchanged.
+    """
     r, s, t = 8, 8, 8
     assert m % (tile_m * herd_m) == 0
     assert n % (tile_n * herd_n) == 0
@@ -218,6 +224,9 @@ def build_module(
     assert tile_m % (2 * r) == 0
     assert tile_n % (2 * t) == 0
     assert tile_k_l1 % s == 0
+    assert epilogue in (None, "silu_mul")
+    half = 2 if epilogue == "silu_mul" else 1  # output columns per accumulator column
+    assert (tile_n // half) % t == 0
 
     tile_bytes = bfp_tile_bytes(tile_n, tile_k_l1)
     k_per_l2 = tile_k_l2 // tile_k_l1
@@ -232,11 +241,13 @@ def build_module(
     # call: one contiguous run per (n_outer, k_outer) tile, unpacked inside
     # mm_bf16_x_bfp16.cc as aie::block_vector<bfp16ebs8>.
     B = air.tensor([N_div, K_div, tile_bytes], i8)
-    C = air.tensor([m, n], bf16)
+    C = air.tensor([m, n // half], bf16)
 
     zero_acc = air.extern("zero_vectorized_f32_mn", link_with=KERNEL_OBJ_NAME)
     matmul = air.extern("matmul_bf16_x_bfp16_packed_f32", link_with=KERNEL_OBJ_NAME)
-    to_bf16 = air.extern("f32_to_bf16_mn", link_with=KERNEL_OBJ_NAME)
+    to_bf16 = air.extern(
+        "f32_silu_mul_to_bf16_mn" if half == 2 else "f32_to_bf16_mn", link_with=KERNEL_OBJ_NAME
+    )
 
     with air.launch(
         [range(m // tile_m // herd_m), range(N_div // herd_n)],
@@ -256,7 +267,7 @@ def build_module(
                         [herd_n, k_per_l2, tile_bytes], i8, scope=seg.private()
                     )
                     l2_c = air.alloc(
-                        [herd_m, herd_n, tile_m, tile_n], bf16, scope=seg.private()
+                        [herd_m, herd_n, tile_m, tile_n // half], bf16, scope=seg.private()
                     )
                     # One slab per core, with the segment's lifetime: the K loop
                     # below is at segment scope, so the herd is entered once per
@@ -267,13 +278,14 @@ def build_module(
                         scope=seg.shared(),
                     )
                     drain = air.alloc(
-                        [herd_m, herd_n, tile_n // t, tile_m // r, r, t],
+                        [herd_m, herd_n, tile_n // half // t, tile_m // r, r, t],
                         bf16,
                         scope=seg.shared(),
                     )
 
                     row, col = li * l2_m, lj * l2_n
                     n_outer = lj * herd_n
+                    col_out = lj * (l2_n // half)  # output column of this block in C
 
                     with air.herd(
                         [range(herd_m), range(herd_n)],
@@ -361,7 +373,7 @@ def build_module(
 
                     ops.store(
                         l2_c.transpose(0, 2, 1, 3),
-                        C[row : row + l2_m, col : col + l2_n],
+                        C[row : row + l2_m, col_out : col_out + l2_n // half],
                     )
 
     # bfp16ebs8 is an AIE2P datatype and both lits are REQUIRES: ryzen_ai_npu2,

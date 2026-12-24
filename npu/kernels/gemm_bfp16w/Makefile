@@ -14,6 +14,8 @@ TILE_K_L1 ?= 128
 TILE_K_L2 ?= $(K)
 HERD_M  ?= 2
 HERD_N  ?= 4
+# openfish: extra -D flags for the kernel object (build_artifact.py --epilogue silu_mul)
+KERNEL_DEFS ?=
 
 # bfp16ebs8 MMUL is Peano-only; xchesscc has no bfp16ebs8 codegen path.
 # compile-kernel errors at recipe time if PEANO_INSTALL_DIR is unset.
@@ -45,7 +47,7 @@ compile-kernel:
 		exit 1; \
 	fi
 	$(PEANO_INSTALL_DIR)/bin/clang++ $(PEANOWRAP2P_FLAGS) \
-		-DDIM_M=$(TILE_M) -DDIM_N=$(TILE_N) -DDIM_K=$(TILE_K_L1) \
+		-DDIM_M=$(TILE_M) -DDIM_N=$(TILE_N) -DDIM_K=$(TILE_K_L1) $(KERNEL_DEFS) \
 		-c $(srcdir)/mm_bf16_x_bfp16.cc -o $(BUILD_DIR)/mm_bf16_x_bfp16.o
 
 run: compile-kernel

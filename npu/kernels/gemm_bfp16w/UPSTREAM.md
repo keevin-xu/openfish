@@ -17,3 +17,10 @@ signed mantissas). The registry `bfp16` GEMM build emulates bf16 MMUL with BFP16
 2026-12-24: `f32_to_bf16_mn_impl` converts 16 values per `aie::accum<accfloat,16>::to_vector<bfloat16>()` instead of
 the example's per-value loop (promoted from `npu/experimental/gemm_bfp16w_vconv`, R42: output bit-identical, GEMMs
 1.09-1.63x). The rest of the file is still the example's.
+
+2026-12-24: fc1 + silu_mul epilogue (promoted from `npu/experimental/gemm_bfp16w_silu`, R44/R45). `build_module(...,
+epilogue="silu_mul")` gives C n/2 columns and half-width drain / L2 C buffers, and the drain herd calls the new
+`f32_silu_mul_to_bf16_mn` (y and gate to bf16 under conv_even, then `kernels/silu_mul/silu_and_mul.cc`'s bf16 math in
+floor rounding: bit-identical to fc1 then silu_mul). That function is compiled only with `-DOPENFISH_EPILOGUE_SILU_MUL`
+(Makefile `KERNEL_DEFS`, `build_artifact.py --epilogue silu_mul`); with `epilogue=None` the module and object are the
+same as before.

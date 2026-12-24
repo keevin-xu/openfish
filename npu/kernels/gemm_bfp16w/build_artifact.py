@@ -6,6 +6,9 @@ A stays bf16, accumulation is f32 in L1 and C is narrowed to bf16.
 Tiles: default the example's llama q-proj lit (TILE_M 64, TILE_N 64, TILE_K_L1 128, TILE_K_L2 = K, herd 8x4); --tile-*
 override them (the tuned set from bench/gemm_sweep.py, see build_artifacts.sh).
 Backend settings: the example's common_kwargs, with output_format elf.
+--epilogue silu_mul (fc1 + silu_mul fused, promoted 2026-12-24 from experimental/gemm_bfp16w_silu): C has N/2 columns,
+out = silu(gate) * y; the manifest gets epilogue / out_n and slorado (TxModel) interleaves fc1's
+weight rows per tile_n/2 when openfish_npu_gemm_out_n() reports N/2. File gemm_bfp16w_silu_*.elf.
 """
 import argparse
 import hashlib
@@ -28,6 +31,7 @@ ap.add_argument("--tile-m", type=int, default=64)
 ap.add_argument("--tile-n", type=int, default=64)
 ap.add_argument("--tile-k-l1", type=int, default=128)
 ap.add_argument("--tile-k-l2", type=int, default=None, help="default K")
+ap.add_argument("--epilogue", choices=["none", "silu_mul"], default="none")
 args = ap.parse_args()
 
 TILE = dict(tile_m=args.tile_m, tile_k_l2=args.tile_k_l2 or args.k, tile_k_l1=args.tile_k_l1, tile_n=args.tile_n,
@@ -36,30 +40,36 @@ M, K, N = args.m, args.k, args.n
 assert K <= 2048, "tile_k_l2 = K is only exercised upstream up to K = 2048"
 
 default_tiles = (TILE["tile_m"], TILE["tile_n"], TILE["tile_k_l1"], TILE["tile_k_l2"]) == (64, 64, 128, K)
-build = KDIR / (f"build_m{M}_k{K}_n{N}" if default_tiles else
-                f"build_m{M}_k{K}_n{N}_tm{TILE['tile_m']}_tn{TILE['tile_n']}_k1{TILE['tile_k_l1']}_k2{TILE['tile_k_l2']}")
+silu = args.epilogue == "silu_mul"
+build = KDIR / ((f"build_m{M}_k{K}_n{N}" if default_tiles else
+                 f"build_m{M}_k{K}_n{N}_tm{TILE['tile_m']}_tn{TILE['tile_n']}_k1{TILE['tile_k_l1']}_k2{TILE['tile_k_l2']}")
+                + ("_silu" if silu else ""))
 subprocess.run(["make", "-s", "-C", str(KDIR), "compile-kernel", f"BUILD_DIR={build.name}",
-                f"TILE_M={TILE['tile_m']}", f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}"], check=True)
+                f"TILE_M={TILE['tile_m']}", f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}"]
+               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_SILU_MUL"] if silu else []), check=True)
 os.chdir(build)
 
 from air.backend.xrt import XRTBackend  # noqa: E402
 import matmul_bf16_x_bfp16 as mm  # noqa: E402
 
 module = mm.build_module(M, K, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
-                         TILE["herd_m"], TILE["herd_n"])
+                         TILE["herd_m"], TILE["herd_n"], epilogue="silu_mul" if silu else None)
 backend = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                      instance_name="matmul_bf16_x_bfp16")
 artifact = backend.compile(module)
 
 out = Path(args.out_dir)
 out.mkdir(parents=True, exist_ok=True)
-name = f"gemm_bfp16w_m{M}_k{K}_n{N}.elf"
+name = f"gemm_bfp16w{'_silu' if silu else ''}_m{M}_k{K}_n{N}.elf"
 shutil.copyfile(artifact.output_binary, out / name)
 manifest = {
     "kernel": "gemm_bf16_x_bfp16", "method": "bfp16w", "mmul": "bfp16ebs8-weights", "file": name, "format": "elf",
     "kernel_name": artifact.kernel, "m": M, "k": K, "n": N, **{k: v for k, v in TILE.items() if k.startswith("tile")},
     "tile_bytes": mm.bfp_tile_bytes(TILE["tile_n"], TILE["tile_k_l1"]),
-    "herd": f"{TILE['herd_m']}x{TILE['herd_n']}", "args": "A_bf16,B_bfp16ebs8_packed,C_bf16",
+    "herd": f"{TILE['herd_m']}x{TILE['herd_n']}",
+    "args": "A_bf16,B_bfp16ebs8_packed,C_bf16" + (" (N/2 columns)" if silu else ""),
+    **({"epilogue": "silu_mul", "out_n": N // 2, "weight_rows": f"interleaved [y | gate] per {TILE['tile_n'] // 2}"}
+       if silu else {}),
     "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
 }
 (out / f"gemm_k{K}_n{N}.json").write_text(json.dumps(manifest, indent=2) + "\n")
