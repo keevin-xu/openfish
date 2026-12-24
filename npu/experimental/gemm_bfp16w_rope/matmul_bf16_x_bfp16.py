@@ -371,14 +371,18 @@ def build_module(
                         # channels in emission order, and a LUT channel taken first pushes B onto a 9th logical shim
                         # tile (8 exist; "no ShimNOCTile has sufficient DMA capacity"). Its DMA still has no dependency
                         # on the K loop.
-                        # LUT_SPLIT L2 slabs (each serving herd_m / LUT_SPLIT core rows): the default design already
-                        # takes 12 of the 16 shim input channels (A 8, B 4), so a per-row split (8) does not fit
-                        l2_lut = air.alloc([LUT_SPLIT, lut_rpc * tile_m * tile_n], bf16, scope=seg.private())
-                        lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
-                        ops.load(
-                            l2_lut,
-                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(LUT_SPLIT, lut_rpc * tile_m * tile_n),
-                        )
+                        # LUT_SPLIT unsplit L2 buffers, each serving lut_rpc core rows, pinned to memtile columns
+                        # 8 - LUT_SPLIT .. 7: the default design takes 12 of the 16 shim input channels (A on all 8
+                        # columns, B on columns 0-3), and AIR groups shim channels by the memtile they feed, so the
+                        # LUT streams have to land on columns whose shim still has one free (4-7).
+                        S = tile_m * tile_n
+                        l2_luts = []
+                        for b in range(LUT_SPLIT):
+                            buf = air.alloc([lut_rpc * S], bf16, scope=seg.private(), column=herd_m - LUT_SPLIT + b,
+                                            split=False)
+                            off = lut0 + b * lut_rpc * S
+                            ops.load(buf, LUT[off : off + lut_rpc * S])
+                            l2_luts.append(buf)
 
                     with air.herd(
                         [range(herd_m), range(herd_n)],
@@ -390,8 +394,11 @@ def build_module(
                         def _(tx, ty):
                             if rope:
                                 l1_lut = air.alloc([tile_m * tile_n], bf16, scope=drain_herd.private())
-                                lo = (tx % lut_rpc) * (tile_m * tile_n)
-                                ops.load(l1_lut, l2_lut[tx // lut_rpc, lo : lo + tile_m * tile_n])
+                                for b in range(LUT_SPLIT):
+                                    with ops.branch(tx >= b * lut_rpc):
+                                        with ops.branch(tx <= b * lut_rpc + lut_rpc - 1):
+                                            lo = (tx - b * lut_rpc) * S
+                                            ops.load(l1_lut, l2_luts[b][lo : lo + S])
                                 to_bf16(acc, l1_lut, drain)
                             else:
                                 to_bf16(acc, drain)
