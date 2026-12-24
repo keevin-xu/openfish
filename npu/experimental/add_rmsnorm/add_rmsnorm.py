@@ -60,7 +60,7 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fm
                             acc = air.alloc([1, 1], f32, scope=herd.private(), vector=vector)
                             rstd = air.alloc([1, 1], dtype, scope=herd.private(), vector=vector)
 
-                            ops.load(weight, l2_w[:] if w_l2 else W[:])
+                            ops.load(weight, l2_w if w_l2 else W[:])
 
                             def row_body(r):
                                 ops.load(xrow, X[r : r + 1, :])
