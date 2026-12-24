@@ -21,7 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NPU = HERE.parent.parent
 M, N, ALPHA = 8192, 512, 2.4494897
-MF = 4096  # fused kernel rows per launch: at 8192 a DMA repeat count is 511 (limit 255)
+MF = int(os.environ.get("FUSED_M", 4096))  # fused rows per launch (--m); v1-v3 at 8192: DMA repeat 511 > 255
 NORMS = ["norm1", "norm2"]
 
 
@@ -89,7 +89,7 @@ def worker(kind, d, dump):
         sys.path.insert(0, str(HERE))
         from add_rmsnorm import build_module
         design = os.environ.get("FUSED_DESIGN", "xy")
-        if design == "xy":  # (XY = [x | y] per row, W, O)
+        if design in ("xy", "blk"):  # (XY = [x | y] per row, W, O)
             calls = [(np.concatenate([xb[b:b + MF], yb[b:b + MF]], 1).reshape(-1), w, np.zeros(MF * N, bfloat16))
                      for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
         elif design == "ch":  # (X, Y, W, O)
@@ -101,7 +101,8 @@ def worker(kind, d, dump):
                      for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
         # FUSED_OMIT_PINGPONG (--omit-pingpong): aircc's omit_pingpong for the fused kernel ("" = compiler default)
         op = os.environ.get("FUSED_OMIT_PINGPONG", "")
-        outs, us = run(XRTBackend(instance_name="add_rmsnorm", omit_pingpong=op, **kw), build_module(MF, N, ALPHA, herd_x=8, design=design),
+        outs, us = run(XRTBackend(instance_name="add_rmsnorm", omit_pingpong=op, **kw), build_module(MF, N, ALPHA, herd_x=8, design=design,
+                                                                                      rows_per_dma=int(os.environ.get("FUSED_RPD", 4))),
                        calls)
         res = {"us_per_launch": us, "rows_per_launch": MF, "us_total": us * M / MF}  # us_total: per 8192 rows
     i = 0
@@ -119,11 +120,15 @@ def main():
     ap.add_argument("--dump-dir", default=os.environ.get("OPENFISH_DUMP_DIR"))
     ap.add_argument("--out", default="~/p0/exp/add_rmsnorm/check")
     ap.add_argument("--worker", nargs=2)
-    ap.add_argument("--design", default="xy", choices=["xy", "ch", "v1"], help="fused kernel design (add_rmsnorm.py)")
+    ap.add_argument("--design", default="xy", choices=["blk", "xy", "ch", "v1"], help="fused kernel design (add_rmsnorm.py)")
+    ap.add_argument("--rows-per-dma", type=int, default=4, help="design blk: rows per transfer")
+    ap.add_argument("--m", type=int, default=4096, help="fused kernel rows per launch")
     ap.add_argument("--omit-pingpong", default="", help='fused kernel only: "", "L1", "L2" or "all"')
     a = ap.parse_args()
     os.environ["FUSED_OMIT_PINGPONG"] = a.omit_pingpong
     os.environ["FUSED_DESIGN"] = a.design
+    os.environ["FUSED_RPD"] = str(a.rows_per_dma)
+    os.environ["FUSED_M"] = str(a.m)
     if a.worker:
         worker(a.worker[0], Path(a.worker[1]), a.dump_dir)
         return 0
@@ -155,7 +160,7 @@ def main():
                           corr_vs_cpu_default=float(np.corrcoef(f32(base), ref)[0, 1]))
         print(norm, json.dumps(rows[norm]), flush=True)
     ok = all(r["differing_values"] == 0 for r in rows.values())
-    res = {"m": M, "n": N, "alpha": ALPHA, "design": a.design, "omit_pingpong": a.omit_pingpong, "us_per_launch": t, "norms": rows, "result": "PASS" if ok else "FAIL"}
+    res = {"m": M, "n": N, "alpha": ALPHA, "design": a.design, "rows_per_dma": a.rows_per_dma, "fused_m": a.m, "omit_pingpong": a.omit_pingpong, "us_per_launch": t, "norms": rows, "result": "PASS" if ok else "FAIL"}
     (out / "result.json").write_text(json.dumps(res, indent=1))
     print(json.dumps({"us_per_launch": t, "result": res["result"]}))
     print(out)
