@@ -186,7 +186,8 @@ void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
     aie::vector<bfloat16, VW> one_plus_tanh = aie::add(one_vec, tanh_val);
     aie::vector<bfloat16, VW> sigmoid = aie::mul(half_vec, one_plus_tanh);
     aie::vector<bfloat16, VW> silu = aie::mul(g, sigmoid);
-    aie::store_v(dst + i, aie::mul(silu, u));
+    aie::vector<bfloat16, VW> result = aie::mul(silu, u);
+    aie::store_v(dst + i, result);
   }
   KTRACE_END(OUT_CONVERT);
 }
