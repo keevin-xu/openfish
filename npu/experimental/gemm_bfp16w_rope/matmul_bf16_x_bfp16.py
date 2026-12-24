@@ -250,6 +250,9 @@ def build_module(
     if rope:
         assert lut_rows and lut_rows % (tile_m * herd_m) == 0 and m % lut_rows == 0
         LUT = air.tensor([N_div // herd_n * lut_rows * tile_n], bf16)  # flat [slab, lut_rows * tile_n]
+        LUT_SPLIT = min(4, herd_m)
+        assert herd_m % LUT_SPLIT == 0
+        lut_rpc = herd_m // LUT_SPLIT  # core rows per L2 LUT slab
     C = air.tensor([m, n // half], bf16)
 
     zero_acc = air.extern("zero_vectorized_f32_mn", link_with=KERNEL_OBJ_NAME)
@@ -300,11 +303,13 @@ def build_module(
                     if rope:
                         # this block's rope table rows, one tile_m x tile_n slab per core row; loaded first so it
                         # arrives while the K loop runs
-                        l2_lut = air.alloc([herd_m, tile_m * tile_n], bf16, scope=seg.private())
+                        # LUT_SPLIT L2 slabs (each serving herd_m / LUT_SPLIT core rows): the default design already
+                        # takes 12 of the 16 shim input channels (A 8, B 4), so a per-row split (8) does not fit
+                        l2_lut = air.alloc([LUT_SPLIT, lut_rpc * tile_m * tile_n], bf16, scope=seg.private())
                         lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
                         ops.load(
                             l2_lut,
-                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(herd_m, tile_m * tile_n),
+                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(LUT_SPLIT, lut_rpc * tile_m * tile_n),
                         )
 
                     with air.herd(
@@ -383,7 +388,8 @@ def build_module(
                         def _(tx, ty):
                             if rope:
                                 l1_lut = air.alloc([tile_m * tile_n], bf16, scope=drain_herd.private())
-                                ops.load(l1_lut, l2_lut[tx, :])
+                                lo = (tx % lut_rpc) * (tile_m * tile_n)
+                                ops.load(l1_lut, l2_lut[tx // lut_rpc, lo : lo + tile_m * tile_n])
                                 to_bf16(acc, l1_lut, drain)
                             else:
                                 to_bf16(acc, drain)
