@@ -125,10 +125,11 @@ def main():
     ap.add_argument("--m", type=int, default=4096, help="fused kernel rows per launch")
     ap.add_argument("--omit-pingpong", default="", help='fused kernel only: "", "L1", "L2" or "all"')
     a = ap.parse_args()
-    os.environ["FUSED_OMIT_PINGPONG"] = a.omit_pingpong
-    os.environ["FUSED_DESIGN"] = a.design
-    os.environ["FUSED_RPD"] = str(a.rows_per_dma)
-    os.environ["FUSED_M"] = str(a.m)
+    if not a.worker:  # the parent only: a worker re-parses its own (default) arguments and must keep the parent's
+        os.environ["FUSED_OMIT_PINGPONG"] = a.omit_pingpong
+        os.environ["FUSED_DESIGN"] = a.design
+        os.environ["FUSED_RPD"] = str(a.rows_per_dma)
+        os.environ["FUSED_M"] = str(a.m)
     if a.worker:
         worker(a.worker[0], Path(a.worker[1]), a.dump_dir)
         return 0
