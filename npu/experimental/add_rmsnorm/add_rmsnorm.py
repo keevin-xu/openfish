@@ -17,7 +17,7 @@ from air.api.types import bf16, f32
 EPS = 1e-5
 
 
-def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0):
+def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0, form="fma"):
     """chunk > 0: the row loop as (rows_per_tile // chunk) x chunk nested loops (DMA repeat counts are limited to 255)."""
     if N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
@@ -54,7 +54,10 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0):
                         ops.load(xrow, X[r : r + 1, :])
                         ops.load(yrow, Y[r : r + 1, :])
 
-                        row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                        if form == "fma":
+                            row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                        else:  # debug: separate multiply and add
+                            row[:] = alpha * xrow[:] + yrow[:]
 
                         acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
                         rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
@@ -74,5 +77,5 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0):
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, chunk=0, target="npu2"):
-    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk).build(target=target)
+def build_module(M, N, alpha, herd_x=8, chunk=0, form="fma", target="npu2"):
+    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk, form).build(target=target)
