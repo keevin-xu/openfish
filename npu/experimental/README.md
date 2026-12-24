@@ -124,6 +124,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **promoted 12-24 (R45)**: bit-identical, slorado 29.6 -> 25.0 s |
 | rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **promoted 12-24 (R47)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.7 s |
 | add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **blocked 12-24**: wrong output with two per-row input loads per iteration (compiler / DSL data movement); also not faster as a kernel |
+| gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
