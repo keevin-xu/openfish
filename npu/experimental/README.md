@@ -122,6 +122,8 @@ alongside the iGPU, which faster kernels help.
 | gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **promoted 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical |
 | gemm_bfp16w_aonce | step 4 (microkernel part): convert each call's A tile to bfp16 once into an L1 scratch | **rejected 12-24**: bit-identical but 0.55-0.62x (the in-loop conversions were already hidden in VLIW slots) |
 | gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **promoted 12-24 (R45)**: bit-identical, slorado 29.6 -> 25.0 s |
+| rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **win 12-24 (R46)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.9 s; not promoted |
+| add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **blocked 12-24**: wrong output with two per-row input loads per iteration (compiler / DSL data movement); also not faster as a kernel |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -204,3 +206,14 @@ microkernel. The rest of the NPU time is small ops that run many launches. Candi
 
 Not NPU kernel work but large: sdp_attn's iGPU casts (5.6 s) and running iGPU and NPU work at the same time (they
 never overlap today).
+
+## A and B from the 25 s default — 2026-12-24 (R46)
+
+Reference: the R45 default measured with the experiment binary at default settings, 25.06 s (basecalls identical to
+R45; this also settles the R45 check's 26.7 s as noise).
+
+| item | what was done | result |
+|---|---|---|
+| A rope rows per launch | `rope_rows`: a block-of-rows rope microkernel (32 rows per DMA and call instead of 1), 262,144 rows per launch, nn_npu repeats the 8,192-row LUT (`lut_rows`), selected by `OPENFISH_NPU_ARTIFACTS_ROPE` | **22.87 s** (from 25.06), basecalls 50/50 identical; standalone 259 -> 52 us per 8,192 rows (bit-identical); rotary_emb 3.87 -> 1.50 s; peak RAM 1.70 -> 1.49 GB |
+| B residual + rmsnorm | `add_rmsnorm` DSL kernel (axpy's fma + weighted_rms_norm) | **blocked**: output wrong whenever a row iteration loads two input rows (one load is correct); 8,192 rows per launch does not compile (DMA repeat 511 > 255); 3 input streams per core exceed the shim channels; and no variant was faster than the two kernels it replaces. Details and ways on in `add_rmsnorm/NOTES.md` |
+
