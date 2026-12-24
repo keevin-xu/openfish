@@ -93,6 +93,9 @@ void openfish_rms_qkv_rope_npu_bf16(const uint16_t *in, const float *norm_weight
 int openfish_npu_zerocopy_enabled(const char *op) {
     return npu_zerocopy_enabled(op);
 }
+uint64_t openfish_npu_gemm_out_n(const char *op, uint64_t in_dim, uint64_t out_dim) {
+    return npu_gemm_out_n(op, in_dim, out_dim);
+}
 void openfish_linear_npu_dev_bf16_f32(const char *op, const uint16_t *in, float *out, const float *weight, uint64_t n_rows,
                                       uint64_t in_dim, uint64_t out_dim) {
     linear_npu_dev_bf16_f32(op, in, out, weight, n_rows, in_dim, out_dim);

@@ -47,7 +47,8 @@ static void matmul_vectorized_2x2_bfp16_bf16_f32(const bfloat16 *__restrict pA,
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> outA(pAs);
     for (unsigned q = 0; q < rowA * colA; ++q) {
       aie::vector<bfloat16, sizeA> Aq = aie::load_v<sizeA>(pA + q * sizeA);
-      aie::accum<accfloat, 64> accAq = Aq;
+      aie::accum<accfloat, 64> accAq;
+      accAq = Aq;
       outA << accAq.to_vector<bfp16ebs8>();
     }
   }

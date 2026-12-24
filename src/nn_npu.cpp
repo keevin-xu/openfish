@@ -293,6 +293,7 @@ struct gemm_kernel_t {
     std::string path;
     std::string method;
     uint64_t m = 0, k = 0, n = 0;
+    uint64_t out_n = 0;                  // output columns: n, or fewer with a fused epilogue (manifest "out_n")
     uint64_t tile_n = 0, tile_k_l1 = 0;  // bfp16w weight packing
     xrt::device device;
     xrt::elf elf;
@@ -314,6 +315,7 @@ struct gemm_kernel_t {
           m(std::stoull(manifest_field(json, "m"))),
           k(std::stoull(manifest_field(json, "k"))),
           n(std::stoull(manifest_field(json, "n"))),
+          out_n(json.find("\"out_n\"") == std::string::npos ? n : std::stoull(manifest_field(json, "out_n"))),
           device(0),
           elf(path),
           ctx(device, elf),
@@ -325,7 +327,7 @@ struct gemm_kernel_t {
         if (method == "bfp16w") {
             tile_n = std::stoull(manifest_field(json, "tile_n"));
             tile_k_l1 = std::stoull(manifest_field(json, "tile_k_l1"));
-            bo_c16 = xrt::ext::bo(device, m * n * sizeof(uint16_t));
+            bo_c16 = xrt::ext::bo(device, m * out_n * sizeof(uint16_t));
             c16 = bo_c16.map<uint16_t *>();
             run.set_arg(2, bo_c16);
             return;
@@ -661,6 +663,9 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
         npu_stats_t *sp = nullptr;
         gemm_kernel_t &g = gemm_prepare(op, weight, K, N, sp);
         npu_stats_t &stats = *sp;
+        if (g.out_n != g.n) {
+            throw std::runtime_error("GEMM with a fused epilogue (out_n != n) is only supported on the zero-copy path");
+        }
         gemm_bind_host(g);
 
         const uint64_t m = g.m;
@@ -1225,6 +1230,28 @@ void rms_qkv_rope_npu_bf16(const uint16_t *x, const float *norm_w, const float *
 // its shared output buffer (device-to-device), so nothing passes through host memory. Enabled per op by
 // OPENFISH_NPU_ZEROCOPY (comma list or "all"); rocm=1 npu=1 builds only.
 
+// Output columns of op's K x N GEMM kernel: the manifest's "out_n" (a fused epilogue, e.g. fc1 + silu_mul writes
+// N / 2), else N. Reads the manifest only; the kernel is loaded on first use as usual.
+uint64_t npu_gemm_out_n(const char *op, uint64_t K, uint64_t N) {
+    try {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        if (json.find("\"out_n\"") == std::string::npos) return N;
+        const uint64_t on = std::stoull(manifest_field(json, "out_n"));
+        static std::unordered_map<std::string, bool> told;
+        if (!told[op]) {
+            fprintf(stderr, "[nn_npu] %s: GEMM %lux%lu has a fused epilogue (%s), output %lu columns\n", op,
+                    (unsigned long)K, (unsigned long)N,
+                    json.find("\"epilogue\"") == std::string::npos ? "?" : manifest_field(json, "epilogue").c_str(),
+                    (unsigned long)on);
+            told[op] = true;
+        }
+        return on;
+    } catch (const std::exception &e) {
+        return N;  // no manifest: the GEMM call reports the real error
+    }
+}
+
 int npu_zerocopy_enabled(const char *op) {
     static const std::vector<std::string> ops = [] {
         std::vector<std::string> v;
@@ -1324,7 +1351,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             throw std::runtime_error(f32 ? "f32 output requested but the GEMM ELF is bfp16w (unset OPENFISH_NPU_GEMM_OUT)"
                                          : "bf16 output requested but the GEMM ELF is f32-out (set OPENFISH_NPU_GEMM_OUT=f32)");
         }
-        const uint64_t m = g.m, eb = sizeof(Out), a_bytes = m * K * sizeof(uint16_t), c_bytes = m * N * eb;
+        // ON = output columns (N, or N / 2 for the fc1 + silu_mul epilogue: manifest "out_n")
+        const uint64_t m = g.m, ON = g.out_n, eb = sizeof(Out), a_bytes = m * K * sizeof(uint16_t), c_bytes = m * ON * eb;
         shared_ensure(g.zc_a, g.device, a_bytes);
         shared_buf_t &zo = f32 ? g.zc_c32 : g.zc_c16;
         shared_ensure(zo, g.device, c_bytes);
@@ -1355,7 +1383,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_POP();
             guard_wait_dev({&zo}, c_bytes, eb, stats);
             TRACE_PUSH("ph:out");
-            hip_copy_async(dout + begin * N, zo.dptr, count * N * eb);
+            hip_copy_async(dout + begin * ON, zo.dptr, count * ON * eb);
             TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
@@ -1369,7 +1397,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         stats.calls += 1;
         stats.launches += launches;
         stats.zc_launches += launches;
-        stats.elements += rows * N;
+        stats.elements += rows * ON;
     } catch (const std::exception &e) {
         OPENFISH_ERROR("linear_npu_dev(%s): %s", op, e.what());
         exit(EXIT_FAILURE);

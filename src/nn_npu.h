@@ -43,6 +43,7 @@ void rms_qkv_rope_npu_bf16(const uint16_t *x, const float *norm_w, const float *
 
 // Zero-copy iGPU <-> NPU (rocm=1 npu=1): device-pointer (iGPU memory) variants; OPENFISH_NPU_ZEROCOPY = ops or "all"
 int npu_zerocopy_enabled(const char *op);
+uint64_t npu_gemm_out_n(const char *op, uint64_t K, uint64_t N);
 void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, const float *weight, uint64_t rows, uint64_t K,
                              uint64_t N);
 void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, const float *weight, uint64_t rows, uint64_t K,
