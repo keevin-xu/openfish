@@ -88,7 +88,7 @@ def worker(kind, d, dump):
     else:
         sys.path.insert(0, str(HERE))
         from add_rmsnorm import build_module
-        calls = [(xb[b:b + MF].reshape(-1), yb[b:b + MF].reshape(-1), w, np.zeros(MF * N, bfloat16))
+        calls = [(xb[b:b + MF].reshape(-1), np.concatenate([w[None, :], yb[b:b + MF]]).reshape(-1), np.zeros(MF * N, bfloat16))
                  for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
         outs, us = run(XRTBackend(instance_name="add_rmsnorm", **kw), build_module(MF, N, ALPHA, herd_x=8), calls)
         res = {"us_per_launch": us, "rows_per_launch": MF, "us_total": us * M / MF}  # us_total: per 8192 rows
