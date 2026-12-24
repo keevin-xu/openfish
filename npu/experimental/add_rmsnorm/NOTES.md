@@ -50,3 +50,27 @@ Rule learned: per core at most 2 input flows, and a one-off transfer cannot shar
 per-iteration transfers.
 Not done: slorado integration (nn_npu op + TxModel norm call site); blocks of rows per DMA (as rope_rows: would also
 lift the 4,096-row limit, which is a per-row-BD repeat count, and likely speed up the kernel itself).
+
+## 2026-12-24 — blocks of rows (v4, `design="blk"`): no gain; v3 at 8,192 rows per launch is the best
+Correction first: check.py's workers re-parsed their own arguments and reset FUSED_DESIGN / FUSED_OMIT_PINGPONG to the
+defaults (fixed: the parent sets them, eec893b). So the earlier `--omit-pingpong L1` test never applied, and the first
+v4 sweep ran v3. Redone:
+- v1 at 2,048 rows, ping-pong on (15 buffers per core) and really off (8 buffers): both wrong (corr 0.24-0.26), both
+  with 3 packet-switched channels. Ping-pong is not the cause; 3 input flows per core are (as concluded before, now
+  measured).
+- Real data, norm1 + norm2, all PASS bit-identical unless noted, us per 8,192 rows (axpy + rmsnorm ~1,442-1,452):
+
+  | design | rows per transfer | rows per launch | fused us / 8,192 rows |
+  |---|---|---|---|
+  | xy (v3) | 1 | 4,096 | 1,464 |
+  | xy (v3) | 1 | **8,192** | **1,231 (1.18x)** |
+  | blk (v4) | 4 | 8,192 | 1,313 |
+  | blk | 8 / 16 | 8,192 | link fails: `.text` overflows program memory by ~6.1 KB (rows unrolled at trace time) |
+  | blk | 32 | 8,192 | L1 96 KB > 64 KB |
+
+  (`~/p0/exp/add_rmsnorm/check/2026-12-24_2117xx`, log `~/p0/exp/add_rmsnorm/sweep.log`.) v3 compiles at 8,192 rows
+  with the channel design (the v1 limit was the auto-lowered loads' DMA repeat count).
+- Why blocks do not help here, unlike rope_rows: a rope row is 64 values, so the per-row DMA dominated; here a row
+  moves 2 KB in and 1 KB out, the transfer cost is already amortized, and the per-row math (two copies of the xy
+  halves, fma, f32 reduction, rsqrt, two multiplies: ~1.2 us per row per core) is the limit. Faster would need less
+  per-row work (e.g. no half copies, if ops.fma accepted a row of the packed buffer), not bigger transfers.
