@@ -29,21 +29,22 @@ compile() {
 check() {  # <label> <kernel subdir> <source name> <object name> <flag to drop or ""> <make args...>
     local label=$1 sub=$2 srcname=$3 obj=$4 drop=$5
     shift 5
-    local kdir="$NPU/kernels/$sub"
+    local kdir="$NPU/kernels/$sub" tag
+    tag=$(echo "$label" | tr ' /' '_-')  # folder-safe
     mkdir -p "$T/src/$sub"
     # the base copy sits in a same-named folder so its includes ("zero.cc", ...) resolve against the kernel dir
     git -C "$NPU" show "$BASE:npu/kernels/$sub/$srcname" > "$T/src/$sub/$srcname"
     for f in "$kdir"/*.cc "$kdir"/*.h; do [ -e "$f" ] && [ "$(basename "$f")" != "$srcname" ] && cp "$f" "$T/src/$sub/"; done
-    compile "$kdir" "$T/src/$sub/$srcname" "$obj" "$T/base_$label" "$drop" "$@"
-    compile "$kdir" "$kdir/$srcname" "$obj" "$T/now_$label" "$drop" "$@"
+    compile "$kdir" "$T/src/$sub/$srcname" "$obj" "$T/base_$tag" "$drop" "$@"
+    compile "$kdir" "$kdir/$srcname" "$obj" "$T/now_$tag" "$drop" "$@"
     local od="$PEANO_INSTALL_DIR/bin/llvm-objdump"
-    if [ ! -s "$T/base_$label/$obj" ] || [ ! -s "$T/now_$label/$obj" ]; then
+    if [ ! -s "$T/base_$tag/$obj" ] || [ ! -s "$T/now_$tag/$obj" ]; then
         echo "$label: COMPILE FAILED"; rc=1; return
     fi
-    "$od" -d --no-show-raw-insn "$T/base_$label/$obj" | tail -n +3 > "$T/base_$label.dis"
-    "$od" -d --no-show-raw-insn "$T/now_$label/$obj" | tail -n +3 > "$T/now_$label.dis"
-    if cmp -s "$T/base_$label/$obj" "$T/now_$label/$obj"; then echo "$label: object identical"
-    elif cmp -s "$T/base_$label.dis" "$T/now_$label.dis"; then echo "$label: code identical (object differs outside the code)"
+    "$od" -d --no-show-raw-insn "$T/base_$tag/$obj" | tail -n +3 > "$T/base_$tag.dis"
+    "$od" -d --no-show-raw-insn "$T/now_$tag/$obj" | tail -n +3 > "$T/now_$tag.dis"
+    if cmp -s "$T/base_$tag/$obj" "$T/now_$tag/$obj"; then echo "$label: object identical"
+    elif cmp -s "$T/base_$tag.dis" "$T/now_$tag.dis"; then echo "$label: code identical (object differs outside the code)"
     else echo "$label: DIFFERENT"; rc=1; fi
 }
 
