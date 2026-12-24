@@ -152,8 +152,80 @@ def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, stage="full", target="npu2", design="ch"):
-    """design "ch" (default): build_launch_ch, args (X, Y, W, O). "v1": build_launch, args (X, YW = [w | y], O)."""
+def build_launch_xy(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
+    """v3 (2026-12-24): x and y interleaved per row in one input, XY [M, 2N] = [x_row | y_row], one transfer per row on
+    channel XYIn; the weight alone on WIn. Why: a core has 2 input DMA channels, and v2 (weight sent ahead of the x
+    rows on one channel) showed that the core side lowers all gets of a channel into one repeating ring of buffer
+    descriptors, so a one-off get (the weight) and per-row gets cannot share a channel (debug_stages copy_x: every
+    third x row went into the weight buffer). Args: XY [M, 2N], W [N], O [M, N]."""
+    if N % vector:
+        raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
+    if M % herd_x:
+        raise ValueError(f"M ({M}) must be divisible by herd_x ({herd_x})")
+    rpt = M // herd_x
+
+    XY = air.tensor([M, 2 * N], dtype)
+    W = air.tensor([N], dtype)
+    O = air.tensor([M, N], dtype)
+    xyin = air.channel("XYIn", size=[herd_x])
+    win = air.channel("WIn", size=[herd_x])
+    oout = air.channel("OOut", size=[herd_x])
+
+    with air.launch(name="add_rmsnorm") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    for t in air.parallel(herd_x):
+                        win.put(W[:], indices=[t])
+                    for t in air.parallel(herd_x):
+                        for it in air.sequential(rpt):
+                            r = it + t * rpt
+                            xyin.put(XY[r : r + 1, :], indices=[t])
+
+                    with air.herd([range(herd_x)], name="herd_0", shape=(herd_x,)) as herd:
+
+                        @herd.body
+                        def _(tx):
+                            xy = air.alloc([2, N], dtype, scope=herd.private(), vector=vector)
+                            row = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            out = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            weight = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            acc = air.alloc([1, 1], f32, scope=herd.private(), vector=vector)
+                            rstd = air.alloc([1, 1], dtype, scope=herd.private(), vector=vector)
+
+                            win.get(weight, indices=[tx])
+                            for it in air.sequential(rpt):
+                                xyin.get(xy, indices=[tx])
+                                xr, yr = xy[0:1, :], xy[1:2, :]
+                                if stage in ("copy_x", "copy_y", "copy_w"):
+                                    out[:] = {"copy_x": xr, "copy_y": yr, "copy_w": weight[:]}[stage]
+                                else:
+                                    row[:] = ops.fma(alpha, xr, yr)
+                                    if stage == "add":
+                                        out[:] = row[:]
+                                    else:
+                                        acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                                        rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
+                                        out[:] = row[:] * rstd[:] * weight[:]
+                                oout.put(out, indices=[tx])
+
+                    for t in air.parallel(herd_x):
+                        for it in air.sequential(rpt):
+                            r = it + t * rpt
+                            oout.get(O[r : r + 1, :], indices=[t])
+
+    return launch
+
+
+def build_module(M, N, alpha, herd_x=8, stage="full", target="npu2", design="xy"):
+    """design "xy" (default): build_launch_xy, args (XY, W, O). "ch": build_launch_ch, args (X, Y, W, O) (wrong: weight
+    and x rows share a channel). "v1": build_launch, args (X, YW = [w | y], O) (wrong: packet-switched fallback)."""
+    if design == "xy":
+        return build_launch_xy(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)
     if design == "ch":
         return build_launch_ch(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)
     return build_launch(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)

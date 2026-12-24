@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""add_rmsnorm v2 (channel design) debug: each stage on random data, M = 4096, N = 512, herd 8, vs numpy.
+"""add_rmsnorm channel designs (--design xy = v3, ch = v2) debug: each stage on random data, M = 4096, N = 512, herd 8, vs numpy.
   copy_x / copy_y / copy_w: out row i should equal x[i] / y[i] / w exactly; add: bf16(alpha * x + y); full: rmsnorm.
 Prints exact-row matches, correlation, and for wrong rows the input row that matches best.
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
@@ -20,6 +20,7 @@ M, N, A = 4096, 512, 2.4494897
 ap = argparse.ArgumentParser()
 ap.add_argument("--stages", nargs="+", default=["copy_x", "copy_y", "copy_w", "add", "full"])
 ap.add_argument("--omit-pingpong", default="")
+ap.add_argument("--design", default="xy", choices=["xy", "ch"])
 ap.add_argument("--out", default="~/p0/exp/add_rmsnorm/debug_ch")
 a = ap.parse_args()
 from add_rmsnorm import build_module  # noqa: E402
@@ -35,15 +36,20 @@ exp = {"copy_x": xf, "copy_y": yf, "copy_w": np.broadcast_to(wf, (M, N)), "add":
        "full": k / np.sqrt((k * k).mean(-1, keepdims=True) + 1e-5) * wf}
 root = Path(a.out).expanduser()
 for st in a.stages:
-    d = root / (st + (f"_omit{a.omit_pingpong}" if a.omit_pingpong else ""))
+    d = root / (f"{a.design}_{st}" + (f"_omit{a.omit_pingpong}" if a.omit_pingpong else ""))
     d.mkdir(parents=True, exist_ok=True)
     os.chdir(d)
     be = XRTBackend(target_device="npu2", omit_while_true_loop=False, output_format="elf", instance_name="add_rmsnorm",
                     omit_pingpong=a.omit_pingpong)
-    art = be.compile(build_module(M, N, A, herd_x=8, stage=st))
+    art = be.compile(build_module(M, N, A, herd_x=8, stage=st, design=a.design))
     inv = be.load(art)
     try:
-        o = np.asarray(inv(x.reshape(-1), y.reshape(-1), w, np.zeros(M * N, bfloat16))[3]).reshape(M, N).astype(np.float32)
+        if a.design == "xy":
+            xy = np.concatenate([x, y], 1)
+            o = np.asarray(inv(xy.reshape(-1), w, np.zeros(M * N, bfloat16))[2])
+        else:
+            o = np.asarray(inv(x.reshape(-1), y.reshape(-1), w, np.zeros(M * N, bfloat16))[3])
+        o = o.reshape(M, N).astype(np.float32)
     finally:
         be.unload()
     e = exp[st]

@@ -88,8 +88,11 @@ def worker(kind, d, dump):
     else:
         sys.path.insert(0, str(HERE))
         from add_rmsnorm import build_module
-        design = os.environ.get("FUSED_DESIGN", "ch")
-        if design == "ch":  # (X, Y, W, O)
+        design = os.environ.get("FUSED_DESIGN", "xy")
+        if design == "xy":  # (XY = [x | y] per row, W, O)
+            calls = [(np.concatenate([xb[b:b + MF], yb[b:b + MF]], 1).reshape(-1), w, np.zeros(MF * N, bfloat16))
+                     for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
+        elif design == "ch":  # (X, Y, W, O)
             calls = [(xb[b:b + MF].reshape(-1), yb[b:b + MF].reshape(-1), w, np.zeros(MF * N, bfloat16))
                      for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
         else:  # v1: (X, [w | Y], O)
@@ -116,7 +119,7 @@ def main():
     ap.add_argument("--dump-dir", default=os.environ.get("OPENFISH_DUMP_DIR"))
     ap.add_argument("--out", default="~/p0/exp/add_rmsnorm/check")
     ap.add_argument("--worker", nargs=2)
-    ap.add_argument("--design", default="ch", choices=["ch", "v1"], help="fused kernel design (add_rmsnorm.py)")
+    ap.add_argument("--design", default="xy", choices=["xy", "ch", "v1"], help="fused kernel design (add_rmsnorm.py)")
     ap.add_argument("--omit-pingpong", default="", help='fused kernel only: "", "L1", "L2" or "all"')
     a = ap.parse_args()
     os.environ["FUSED_OMIT_PINGPONG"] = a.omit_pingpong
