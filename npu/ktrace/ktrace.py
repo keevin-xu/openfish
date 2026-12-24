@@ -36,17 +36,19 @@ NPU = Path(__file__).resolve().parent.parent
 # per kernel: source folder, the default's kernel-set folder (manifests give M and tiles), object name, ops (K, N),
 # regions marked in its microkernel, a compile flag to drop (gemm_bf16: native = without bfp16 emulation)
 KERNELS = {
-    "gemm_bfp16w": dict(kdir="gemm_bfp16w", folder="gemm_bfp16w_tuned", obj="mm_bf16_x_bfp16.o",
+    "gemm_bfp16w": dict(kdir="kernels/gemm_bfp16w", folder="gemm_bfp16w_tuned", obj="mm_bf16_x_bfp16.o",
                         ops={"fc1": (512, 4096), "fc2": (2048, 512), "wqkv": (512, 1536), "out_proj": (512, 512),
                              "upsample": (512, 1024)},
                         regions=["MATMUL", "MM_KLOOP", "OUT_CONVERT", "ZERO"], drop=None),
     # conv (configs/default.env: OPENFISH_NPU_GEMM_ARTIFACTS_CONV=gemm_native); im2col shapes, K and N zero-padded:
     # conv1 K 5->256, conv2 320->512, conv3/conv5 576/640->768, conv4 1152->1280; N 64/128/512 -> 512
-    "gemm_bf16": dict(kdir="gemm_bf16", folder="gemm_native", obj="mm.o",
+    "gemm_bf16": dict(kdir="kernels/gemm_bf16", folder="gemm_native", obj="mm.o",
                       ops={"conv1": (256, 512), "conv2": (512, 512), "conv3": (768, 512), "conv4": (1280, 512)},
                       regions=["MATMUL", "MM_KLOOP", "ZERO"], drop="-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16"),
 }
-OP_KERNEL = {op: k for k, v in KERNELS.items() for op in v["ops"]}
+# experiments (npu/experimental/<name>/): same ops and default settings, traced with --kernel <name>
+KERNELS["gemm_bfp16w_vconv"] = dict(KERNELS["gemm_bfp16w"], kdir="experimental/gemm_bfp16w_vconv")
+OP_KERNEL = {op: k for k, v in KERNELS.items() if not v["kdir"].startswith("experimental") for op in v["ops"]}
 REGIONS = sorted({r for v in KERNELS.values() for r in v["regions"]})
 HERD = (4, 4)
 
@@ -63,7 +65,7 @@ def manifest(kernel, op):
 def compile_obj(kernel, man, region, build):
     """The kernel Makefile's compile command (continuations joined), minus the dropped flag, plus the region define."""
     spec = KERNELS[kernel]
-    kdir = NPU / "kernels" / spec["kdir"]
+    kdir = NPU / spec["kdir"]
     cmd = subprocess.run(["make", "-s", "-n", "-C", str(kdir), "compile-kernel", f"BUILD_DIR={build}",
                           f"TILE_M={man['tile_m']}", f"TILE_N={man['tile_n']}", f"TILE_K_L1={man['tile_k_l1']}",
                           f"TILE_K_L2={man['tile_k_l2']}"], check=True, capture_output=True, text=True).stdout
@@ -89,7 +91,7 @@ def setup(kernel, man, kdir, herd):
     M, K, N = man["m"], man["k"], man["n"]
     tm, tn, tk1, tk2 = man["tile_m"], man["tile_n"], man["tile_k_l1"], man["tile_k_l2"]
     rng = np.random.default_rng(0)
-    if kernel == "gemm_bfp16w":
+    if kernel.startswith("gemm_bfp16w"):
         import matmul_bf16_x_bfp16 as mm
         module = mm.build_module(M, K, N, tm, tk2, tk1, tn, herd[0], herd[1])
         a_bf = rng.standard_normal((M, K)).astype(np.float32).astype(bfloat16)
@@ -373,7 +375,7 @@ def report(run):
         mm_, kl, oc, z = share("MATMUL"), share("MM_KLOOP"), share("OUT_CONVERT"), share("ZERO")
         blocks_call = tm * tn * tk1 // 512  # 8x8x8 multiply blocks per call
         steps_kloop = tk1 // 8
-        mac = "MAC instructions (mac_8x8_8x8T)" if kernel == "gemm_bfp16w" else "8x8x8 bf16 multiply blocks (aie::mmul::mac)"
+        mac = "MAC instructions (mac_8x8_8x8T)" if kernel.startswith("gemm_bfp16w") else "8x8x8 bf16 multiply blocks (aie::mmul::mac)"
         L += ["## Breakdown", "",
               f"- inside matmul calls: **{mm_:.1f}%** of core cycles, of which the K loop (loads, conversions, MACs) "
               f"{kl:.1f}% and the rest of the call (partial-sum load/store, loop setup) {mm_ - kl:.1f}%"]
@@ -416,6 +418,7 @@ def report(run):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--op", choices=list(OP_KERNEL), help="fc1 fc2 wqkv out_proj upsample (gemm_bfp16w), conv1-4 (gemm_bf16)")
+    ap.add_argument("--kernel", choices=list(KERNELS), help="default: the op's default kernel; or an experiment")
     ap.add_argument("--region", default="all", choices=["all", "NONE", "TIMING"] + REGIONS)
     ap.add_argument("--timing", action="store_true", help="gemm_bf16: also time fused-cast vs GEMM-only, untraced, 8x4")
     ap.add_argument("--trace-size", type=int, default=16 << 20)
@@ -434,7 +437,8 @@ def main():
         import ktrace_perfetto
         ktrace_perfetto.write(a.perfetto)
         return 0
-    kernel = OP_KERNEL[a.op]
+    kernel = a.kernel or OP_KERNEL[a.op]
+    assert a.op in KERNELS[kernel]["ops"], f"{a.op} is not an op of {kernel}"
     if a.worker:
         r = run_timing(kernel, a.op, Path(a.dir)) if a.region == "TIMING" else run_one(kernel, a.op, a.region, Path(a.dir), a.trace_size)
         return 0 if r["output_check"] == "pass" else 1
@@ -448,8 +452,8 @@ def main():
         d = run / reg.lower()
         d.mkdir()
         t0 = time.time()
-        p = subprocess.run([sys.executable, __file__, "--worker", "--op", a.op, "--region", reg, "--dir", str(d),
-                            "--trace-size", str(a.trace_size)], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, __file__, "--worker", "--op", a.op, "--kernel", kernel, "--region", reg,
+                            "--dir", str(d), "--trace-size", str(a.trace_size)], capture_output=True, text=True)
         (d / "worker.log").write_text(p.stdout + p.stderr)
         ok &= p.returncode == 0
         print(f"{a.op} {reg:12s} exit {p.returncode}  {time.time() - t0:.0f} s", flush=True)
