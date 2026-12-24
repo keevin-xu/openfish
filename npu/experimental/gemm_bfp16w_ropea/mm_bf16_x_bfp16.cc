@@ -204,11 +204,14 @@ void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
 // copy it to `lut` and set `flag`; the drain then rotates (flag 1) or only converts (flag 0).
 #define ROPEA_MARK_ROT 1
 #define ROPEA_MARK_PLAIN 2
+#define ROPEA_MARK_SKIP 3  // a padding K step (keeps the K-step count even: an odd count makes the L1 ping-pong
+                           // allocate a third A / B tile, which does not fit L1)
 #ifndef ROPE_ROUNDING
 #define ROPE_ROUNDING aie::rounding_mode::floor
 #endif
 void matmul_bf16_x_bfp16_lut_f32(bfloat16 *pA, uint8_t *pB_bytes, float *pC, bfloat16 *lut, int32_t *flag) {
   const uint8_t e0 = pB_bytes[0];
+  if (e0 == ROPEA_MARK_SKIP && pB_bytes[9] == e0) return;
   if ((e0 == ROPEA_MARK_ROT || e0 == ROPEA_MARK_PLAIN) && pB_bytes[9] == e0) {
     if (e0 == ROPEA_MARK_ROT) {
       for (unsigned i = 0; i < DIM_M * DIM_K; i += 32)

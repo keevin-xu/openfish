@@ -10,3 +10,6 @@ skips the multiply, so the accumulation is the default's; output should be bit-i
 Costs: +12.5% A bytes and one more K step of DMA (no multiply) in wqkv; on the host, A' per launch (in slorado: the
 table columns written once, x rows by a strided copy).
 Gate: `check.py` (real L0 data, 16,384 rows) bit-identical to the default wqkv kernel -> rope kernel.
+- First compile (K' = K + 64 = 9 K steps, tile_k_l2 192): L1 allocation failed. 9 steps is odd for every chunking,
+  and the L1 ping-pong unroll then allocates a third A and B tile (3 x 8 KB + 3 x 4.6 KB) -> ~70 KB. Fix: K' = K + 128
+  (table step + a skip step, marker 3), 10 steps; +25% A bytes instead of +12.5%.

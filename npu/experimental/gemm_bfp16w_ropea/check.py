@@ -4,8 +4,9 @@ default rope kernel = kernels/rope rope_rows design), on real SUP layer-0 data (
 cos / sin), M = 16,384 rows (16 x T 1024), herd 8x4, tiles m/n/k_l1 64/64/64 (the default wqkv's).
 
   separate: experimental/gemm_bfp16w_rope/check.py's default + rope workers (same reference as the first D attempt)
-  fused:    A' = [x | table row (t = row % T)] (K + 64 columns), B' = pack([W.T ; 64 zero rows]) with the last K
-            chunk's exponent bytes set to 1 (q / k column tiles) or 2 (v), one GEMM -> [M, 1536] rotated
+  fused:    A' = [x | table row (t = row % T) | 64 zeros] (K + 128 columns), B' = pack([W.T ; 128 zero rows]) with
+            the table chunk's exponent bytes set to 1 (q / k column tiles) or 2 (v) and the pad chunk's to 3 (skip),
+            one GEMM -> [M, 1536] rotated
 PASS = some rounding (ROPE_ROUNDING) gives output bit-identical to the separate path.
 
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
@@ -28,7 +29,8 @@ import check as ref  # noqa: E402  (the first D attempt's check: data(), run_def
 
 K, N, D, TM, TN, TK1 = 512, 1536, 64, 64, 64, 64
 ROPE_COLS = 1024  # q and k
-MARK_ROT, MARK_PLAIN = 1, 2
+MARK_ROT, MARK_PLAIN, MARK_SKIP = 1, 2, 3
+EXTRA = 2 * TK1  # extra K columns: the table step + a skip step (an even K-step count; odd overflows L1)
 
 
 def build_inputs(dump):
@@ -38,13 +40,13 @@ def build_inputs(dump):
     import matmul_bf16_x_bfp16 as mm
     a32, w, _, table, _, T = ref.data(dump)
     M = a32.shape[0]
-    a = np.concatenate([a32, table[np.arange(M) % T]], 1).astype(bfloat16)  # [M, K + 64]
-    bt = np.concatenate([np.ascontiguousarray(w.T), np.zeros((TK1, N), np.float32)], 0).astype(bfloat16)
-    packed = mm.pack_b_bfp16ebs8(bt, TN, TK1)  # [N / TN, (K + 64) / TK1, tile_bytes]
-    last = packed[:, -1, :]
-    assert not (last.reshape(-1, 9)[:, 1:]).any(), "the marked K chunk must have zero mantissas"
+    a = np.concatenate([a32, table[np.arange(M) % T], np.zeros((M, TK1), np.float32)], 1).astype(bfloat16)
+    bt = np.concatenate([np.ascontiguousarray(w.T), np.zeros((EXTRA, N), np.float32)], 0).astype(bfloat16)
+    packed = mm.pack_b_bfp16ebs8(bt, TN, TK1)  # [N / TN, (K + EXTRA) / TK1, tile_bytes]
+    assert not (packed[:, -2:, :].reshape(-1, 9)[:, 1:]).any(), "the marked K chunks must have zero mantissas"
     for nb in range(N // TN):
-        last[nb, ::9] = MARK_ROT if nb * TN < ROPE_COLS else MARK_PLAIN
+        packed[nb, -2, ::9] = MARK_ROT if nb * TN < ROPE_COLS else MARK_PLAIN
+        packed[nb, -1, ::9] = MARK_SKIP
     return mm, a, packed
 
 
@@ -80,7 +82,7 @@ def main():
     ap.add_argument("--dump-dir", default=os.environ.get("OPENFISH_DUMP_DIR"))
     ap.add_argument("--out", default="~/p0/exp/gemm_bfp16w_ropea/check")
     ap.add_argument("--roundings", nargs="+", default=["floor", "conv_even"])
-    ap.add_argument("--tile-k-l2", type=int, default=192)
+    ap.add_argument("--tile-k-l2", type=int, default=128)
     ap.add_argument("--compile-only", action="store_true", help="build the fused kernel once (floor), no NPU")
     ap.add_argument("--worker", nargs=2)
     a = ap.parse_args()
