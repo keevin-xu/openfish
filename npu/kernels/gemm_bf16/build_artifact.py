@@ -4,6 +4,9 @@
 --mmul bfp16: registry build (AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16; fast, lossy on heavy-tailed data)
 --mmul native: the same mm_aie2p.cc without that define (accurate, ~CPU speed); see npu/bench/results.md.
 Same module/backend settings as test/test_gemm_npu.py (the Phase-1 path).
+--tile-n / --herd-n / --tile-k-l2 (2026-12-24, from npu/experimental/gemm_bf16_convpad): conv's GEMMs at the real conv
+K and N (e.g. N 64 = tile_n 16 x herd_n 4); defaults are the registry tiling above. The M*K*N >= 4e9 check (registry
+regime) only applies to the default tiling.
 """
 import argparse
 import hashlib
@@ -23,16 +26,22 @@ ap.add_argument("--k", type=int, required=True)
 ap.add_argument("--n", type=int, required=True)
 ap.add_argument("--mmul", choices=["bfp16", "native"], required=True)
 ap.add_argument("--out-dir", required=True)
+ap.add_argument("--tile-n", type=int, default=128)
+ap.add_argument("--herd-n", type=int, default=4)
+ap.add_argument("--tile-k-l2", type=int, default=256)
 args = ap.parse_args()
 
-TILE = dict(tile_m=64, tile_k_l2=256, tile_k_l1=32, tile_n=128, herd_m=8, herd_n=4)
+TILE = dict(tile_m=64, tile_k_l2=args.tile_k_l2, tile_k_l1=32, tile_n=args.tile_n, herd_m=8, herd_n=args.herd_n)
 M, K, N = args.m, args.k, args.n
-assert M * K * N >= 4e9, "fused-cast is the registry choice only for M*K*N >= 4e9"
+registry = (TILE["tile_n"], TILE["herd_n"], TILE["tile_k_l2"]) == (128, 4, 256)
+assert not registry or M * K * N >= 4e9, "fused-cast is the registry choice only for M*K*N >= 4e9"
 for c in (M % (TILE["tile_m"] * TILE["herd_m"]), K % TILE["tile_k_l2"], N % (TILE["tile_n"] * TILE["herd_n"])):
     assert c == 0, f"illegal tiling for {M}x{K}x{N}"
 
-build = KDIR / f"build_{args.mmul}_m{M}_k{K}_n{N}"
-mk = subprocess.run(["make", "-s", "-n", "-C", str(KDIR), "compile-kernel", f"TILE_M={TILE['tile_m']}"],
+tag = "" if registry else f"_tn{TILE['tile_n']}_h{TILE['herd_m']}x{TILE['herd_n']}_k2{TILE['tile_k_l2']}"
+build = KDIR / f"build_{args.mmul}_m{M}_k{K}_n{N}{tag}"
+mk = subprocess.run(["make", "-s", "-n", "-C", str(KDIR), "compile-kernel", f"TILE_M={TILE['tile_m']}",
+                     f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}", f"TILE_K_L2={TILE['tile_k_l2']}"],
                     check=True, capture_output=True, text=True).stdout
 flag = "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16"
 assert flag in mk
@@ -53,7 +62,7 @@ artifact = backend.compile(module)
 
 out = Path(args.out_dir)
 out.mkdir(parents=True, exist_ok=True)
-name = f"gemm_m{M}_k{K}_n{N}_{args.mmul}.elf"
+name = f"gemm_m{M}_k{K}_n{N}_{args.mmul}{tag}.elf"
 shutil.copyfile(artifact.output_binary, out / name)
 manifest = {
     "kernel": "gemm_bf16", "method": "fused-cast", "mmul": args.mmul, "file": name, "format": "elf",

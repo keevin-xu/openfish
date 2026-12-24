@@ -42,13 +42,18 @@ KERNELS = {
                         regions=["MATMUL", "MM_KLOOP", "OUT_CONVERT", "ZERO"], drop=None),
     # conv (configs/default.env: OPENFISH_NPU_GEMM_ARTIFACTS_CONV=gemm_native); im2col shapes, K and N zero-padded:
     # conv1 K 5->256, conv2 320->512, conv3/conv5 576/640->768, conv4 1152->1280; N 64/128/512 -> 512
-    "gemm_bf16": dict(kdir="kernels/gemm_bf16", folder="gemm_native", obj="mm.o",
-                      ops={"conv1": (256, 512), "conv2": (512, 512), "conv3": (768, 512), "conv4": (1280, 512)},
+    # since 12-24 the default conv set is gemm_native_conv (real K/N: slorado pads K to 32, N to 64)
+    "gemm_bf16": dict(kdir="kernels/gemm_bf16", folder="gemm_native_conv", obj="mm.o",
+                      ops={"conv1": (32, 64), "conv2": (320, 64), "conv3": (576, 128), "conv4": (1152, 128),
+                           "conv5": (640, 512)},
                       regions=["MATMUL", "MM_KLOOP", "ZERO"], drop="-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16"),
 }
+# the padded conv set used until 12-24 (artifacts/gemm_native: K % 256, N % 512), traced as --kernel gemm_bf16_padded
+KERNELS["gemm_bf16_padded"] = dict(KERNELS["gemm_bf16"], folder="gemm_native", alt=True,
+                                   ops={"conv1": (256, 512), "conv2": (512, 512), "conv3": (768, 512), "conv4": (1280, 512)})
 # experiments (npu/experimental/<name>/): same ops and default settings, traced with --kernel <name>
-KERNELS["gemm_bfp16w_vconv"] = dict(KERNELS["gemm_bfp16w"], kdir="experimental/gemm_bfp16w_vconv")
-OP_KERNEL = {op: k for k, v in KERNELS.items() if not v["kdir"].startswith("experimental") for op in v["ops"]}
+KERNELS["gemm_bfp16w_vconv"] = dict(KERNELS["gemm_bfp16w"], kdir="experimental/gemm_bfp16w_vconv", alt=True)
+OP_KERNEL = {op: k for k, v in KERNELS.items() if not v.get("alt") for op in v["ops"]}
 REGIONS = sorted({r for v in KERNELS.values() for r in v["regions"]})
 HERD = (4, 4)
 

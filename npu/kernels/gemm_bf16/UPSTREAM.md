@@ -17,3 +17,7 @@ Run with a private runner lock: `TMPDIR=~/.npu-tmp flock -x -w 1800 $NPU_LOCK ma
 unconditional `event0()/event1()` around the matmul become `KTRACE_BEGIN_KEEP/END_KEEP(MATMUL)` (default builds still
 emit exactly upstream's events), plus `KTRACE_BEGIN/END` regions MM_KLOOP (the K loop) and ZERO (`zero_f32_mn`), which
 compile to nothing by default. Checked by `ktrace/check_untraced_identical.sh` (KERNEL=gemm_bf16).
+
+2026-12-24: build_artifact.py takes --tile-n / --herd-n / --tile-k-l2 (defaults = the registry tiling) and
+build_artifacts.sh also builds `gemm_native_conv/`: conv's GEMMs at the real conv K and N, promoted from
+`npu/experimental/gemm_bf16_convpad` (R42: conv 4.5x, basecalls identical). Microkernel and design code unchanged.

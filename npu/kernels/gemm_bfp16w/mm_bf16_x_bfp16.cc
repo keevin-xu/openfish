@@ -112,12 +112,13 @@ static void f32_to_bf16_mn_impl(const float *__restrict src,
   constexpr unsigned VW = 16;
   constexpr unsigned NTOT = m_tile * n_tile;
   static_assert(NTOT % VW == 0, "m_tile*n_tile must be a multiple of VW");
+  // openfish (promoted 2026-12-24 from experimental/gemm_bfp16w_vconv): one vector conversion for 16 values instead of mlir-air's per-value
+  // loop (vb[j] = (bfloat16)v[j]), which Peano compiles to an extract + whole-register vconv + insert per value
+  // (~6 cycles per value, 54% of fc1's core cycles; npu/ktrace/README.md). Same vconv.bf16.fp32, same rounding mode.
   for (unsigned i = 0; i < NTOT; i += VW) {
-    aie::vector<float, VW> v = aie::load_v<VW>(src + i);
-    aie::vector<bfloat16, VW> vb;
-    for (unsigned j = 0; j < VW; j++)
-      vb[j] = (bfloat16)v[j];
-    aie::store_v(dst + i, vb);
+    aie::accum<accfloat, VW> acc;
+    acc.from_vector(aie::load_v<VW>(src + i));
+    aie::store_v(dst + i, acc.template to_vector<bfloat16>());
   }
 }
 

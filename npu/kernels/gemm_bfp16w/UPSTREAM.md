@@ -13,3 +13,7 @@ signed mantissas). The registry `bfp16` GEMM build emulates bf16 MMUL with BFP16
 `KTRACE_BEGIN/END` markers (regions MATMUL, MM_KLOOP, OUT_CONVERT, ZERO). They compile to nothing unless built with
 `-DOPENFISH_KTRACE=KT_<REGION>` (npu/ktrace/), so the default object file is unchanged (checked by
 `ktrace/check_untraced_identical.sh`).
+
+2026-12-24: `f32_to_bf16_mn_impl` converts 16 values per `aie::accum<accfloat,16>::to_vector<bfloat16>()` instead of
+the example's per-value loop (promoted from `npu/experimental/gemm_bfp16w_vconv`, R42: output bit-identical, GEMMs
+1.09-1.63x). The rest of the file is still the example's.
