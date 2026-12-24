@@ -73,5 +73,78 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, stage="full", target="npu2"):
+def build_launch_ch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
+    """v2 (2026-12-24): explicit channels, at most 2 input flows per core. Why: v1 has three L1 input transfers per core
+    (weight once, x and y per row) and a core has 2 input DMA channels, so aircc made the channels packet-switched
+    (`channel_type = "npu_dma_packet"` in placed.air.mlir), and that is what gave the wrong output (v1's one-load
+    stage, 2 flows, stays circuit-switched and is correct). Here the weight row is sent down x's channel ahead of the
+    x rows, so per core: XIn = [weight, x rows], YIn = y rows, OOut = output rows.
+    Args: X [M, N], Y [M, N], W [N], O [M, N]."""
+    if N % vector:
+        raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
+    if M % herd_x:
+        raise ValueError(f"M ({M}) must be divisible by herd_x ({herd_x})")
+    rpt = M // herd_x
+
+    X = air.tensor([M, N], dtype)
+    Y = air.tensor([M, N], dtype)
+    W = air.tensor([N], dtype)
+    O = air.tensor([M, N], dtype)
+    xin = air.channel("XIn", size=[herd_x])
+    yin = air.channel("YIn", size=[herd_x])
+    oout = air.channel("OOut", size=[herd_x])
+
+    with air.launch(name="add_rmsnorm") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    for t in air.parallel(herd_x):
+                        xin.put(W[:], indices=[t])
+                        for it in air.sequential(rpt):
+                            r = it + t * rpt
+                            xin.put(X[r : r + 1, :], indices=[t])
+                    for t in air.parallel(herd_x):
+                        for it in air.sequential(rpt):
+                            r = it + t * rpt
+                            yin.put(Y[r : r + 1, :], indices=[t])
+
+                    with air.herd([range(herd_x)], name="herd_0", shape=(herd_x,)) as herd:
+
+                        @herd.body
+                        def _(tx):
+                            xrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            yrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            row = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            out = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            weight = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            acc = air.alloc([1, 1], f32, scope=herd.private(), vector=vector)
+                            rstd = air.alloc([1, 1], dtype, scope=herd.private(), vector=vector)
+
+                            xin.get(weight, indices=[tx])
+                            for it in air.sequential(rpt):
+                                xin.get(xrow, indices=[tx])
+                                yin.get(yrow, indices=[tx])
+                                row[:] = ops.fma(alpha, xrow[:], yrow[:])
+                                acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                                rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
+                                out[:] = row[:] * rstd[:] * weight[:]
+                                oout.put(out, indices=[tx])
+
+                    for t in air.parallel(herd_x):
+                        for it in air.sequential(rpt):
+                            r = it + t * rpt
+                            oout.get(O[r : r + 1, :], indices=[t])
+
+    return launch
+
+
+def build_module(M, N, alpha, herd_x=8, stage="full", target="npu2", design="ch"):
+    """design "ch" (default): build_launch_ch, args (X, Y, W, O). "v1": build_launch, args (X, YW = [w | y], O)."""
+    if design == "ch":
+        assert stage == "full"
+        return build_launch_ch(M, N, alpha, bf16, 16, herd_x).build(target=target)
     return build_launch(M, N, alpha, bf16, 16, herd_x, stage).build(target=target)
