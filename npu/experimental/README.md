@@ -118,4 +118,5 @@ alongside the iGPU, which faster kernels help.
 
 | name | idea | status |
 |---|---|---|
-| gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | planned |
+| gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | in progress 12-24 |
+| gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | in progress 12-24 |
