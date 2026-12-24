@@ -300,18 +300,6 @@ def build_module(
                     n_outer = lj * herd_n
                     col_out = lj * (l2_n // half)  # output column of this block in C
 
-                    if rope:
-                        # this block's rope table rows, one tile_m x tile_n slab per core row; loaded first so it
-                        # arrives while the K loop runs
-                        # LUT_SPLIT L2 slabs (each serving herd_m / LUT_SPLIT core rows): the default design already
-                        # takes 12 of the 16 shim input channels (A 8, B 4), so a per-row split (8) does not fit
-                        l2_lut = air.alloc([LUT_SPLIT, lut_rpc * tile_m * tile_n], bf16, scope=seg.private())
-                        lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
-                        ops.load(
-                            l2_lut,
-                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(LUT_SPLIT, lut_rpc * tile_m * tile_n),
-                        )
-
                     with air.herd(
                         [range(herd_m), range(herd_n)],
                         name="herd_0",
@@ -377,6 +365,20 @@ def build_module(
                                     )
                                     ops.load(l1_b, l2_b[ty, j, :])
                                     matmul(l1_a, l1_b, acc)
+
+                    if rope:
+                        # this block's rope table rows. Emitted after the K loop on purpose: air-to-aie hands out shim
+                        # channels in emission order, and a LUT channel taken first pushes B onto a 9th logical shim
+                        # tile (8 exist; "no ShimNOCTile has sufficient DMA capacity"). Its DMA still has no dependency
+                        # on the K loop.
+                        # LUT_SPLIT L2 slabs (each serving herd_m / LUT_SPLIT core rows): the default design already
+                        # takes 12 of the 16 shim input channels (A 8, B 4), so a per-row split (8) does not fit
+                        l2_lut = air.alloc([LUT_SPLIT, lut_rpc * tile_m * tile_n], bf16, scope=seg.private())
+                        lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
+                        ops.load(
+                            l2_lut,
+                            LUT[lut0 : lut0 + l2_m * tile_n].reshape(LUT_SPLIT, lut_rpc * tile_m * tile_n),
+                        )
 
                     with air.herd(
                         [range(herd_m), range(herd_n)],
