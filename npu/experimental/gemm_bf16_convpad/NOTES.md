@@ -25,3 +25,9 @@ thirdparty/dorado/CRFModel.cpp; defaults 256 / 512 = unchanged).
   conv stage 6.90 -> 2.28 s.
 - Both experiments together (`~/custom-profiling-logs/2026-12-24_112122_exp-vconv-convpad_50/`): inference
   **29.68 s**, basecalls 50/50 identical to the default.
+
+## 2026-12-24 — promoted to the default (slorado e12d053)
+`kernels/gemm_bf16/build_artifact.py` takes --tile-n / --herd-n / --tile-k-l2 and `build_artifacts.sh` builds the
+five real-size conv kernels (the settings `build_pick.py` chose) into `artifacts/gemm_native_conv`;
+`configs/default.env` sets `OPENFISH_NPU_GEMM_ARTIFACTS_CONV=$ART/gemm_native_conv`, `OPENFISH_NPU_CONV_PAD_K=32`,
+`OPENFISH_NPU_CONV_PAD_N=64`. See `../README.md` "Promoted to the default".

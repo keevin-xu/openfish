@@ -118,5 +118,28 @@ alongside the iGPU, which faster kernels help.
 
 | name | idea | status |
 |---|---|---|
-| gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | **win 12-24**: bit-identical, GEMMs 1.09-1.63x, slorado 37.2 -> 35.9 s; not promoted yet |
-| gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **win 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical; not promoted yet |
+| gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | **promoted 12-24**: bit-identical, GEMMs 1.09-1.63x, slorado 37.2 -> 35.9 s |
+| gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **promoted 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical |
+
+## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
+
+New default: **29.6 s** inference on 50 reads (was 37.2 s), basecalls 50/50 identical to the old default
+(`~/custom-profiling-logs/2026-12-24_114901_default_check_2026-12-24/`; slorado e12d053, openfish 225a10b, binary
+`~/p0/bin/default/slorado-rocm-npu` 0268695c; branch npu-exp-microkernels — npu-adapting still has the 37 s default).
+
+What changed:
+
+| what | where | before -> after |
+|---|---|---|
+| bfp16w output conversion vectorized (from `gemm_bfp16w_vconv`) | `kernels/gemm_bfp16w/mm_bf16_x_bfp16.cc` (`f32_to_bf16_mn_impl`) | per-value loop -> 16 values per `to_vector<bfloat16>()` |
+| default bfp16w kernel set rebuilt with it | `artifacts/gemm_bfp16w_tuned/` (server) | same M / tiles, new ELFs |
+| conv GEMMs at the real K / N (from `gemm_bf16_convpad`) | `kernels/gemm_bf16/build_artifact.py` (--tile-n / --herd-n / --tile-k-l2), `build_artifacts.sh` (conv set) | new folder `artifacts/gemm_native_conv/` (server): 32x64, 320x64, 576x128, 1152x128, 640x512 |
+| slorado pads conv's im2col GEMM to the new sizes | `thirdparty/dorado/CRFModel.cpp` (`OPENFISH_NPU_CONV_PAD_K/_N`, defaults 256 / 512) | default.env sets 32 / 64 |
+| default settings | `configs/default.env` | `OPENFISH_NPU_GEMM_ARTIFACTS_CONV=$ART/gemm_native_conv`, `OPENFISH_NPU_CONV_PAD_K=32`, `OPENFISH_NPU_CONV_PAD_N=64` |
+| default binaries rebuilt at slorado e12d053 | `~/p0/bin/default/` (server) | rocm-npu 4d13c701 -> 0268695c (trace 56626935, cpu c8e49e21) |
+| ktrace | `ktrace/ktrace.py` (conv kernel = the real-size set, ops conv1-5; the old set as `--kernel gemm_bf16_padded`), `check_untraced_identical.sh` (compares against a marker-stripped copy of the current source; PASS at all 6 tile settings) | |
+
+Rollback: the old kernel set is in `~/p0/artifacts-backup/2026-12-23/gemm_bfp16w_tuned/`, the old binaries in
+`~/p0/bin/default-2026-12-23/`; the old conv set `artifacts/gemm_native/` is untouched. Restore those and set
+`OPENFISH_NPU_GEMM_ARTIFACTS_CONV=$ART/gemm_native OPENFISH_NPU_CONV_PAD_K=256 OPENFISH_NPU_CONV_PAD_N=512`.
+`artifacts/gemm_bfp16w/` (the non-tuned set, not used by the default) still holds ELFs built before the change.

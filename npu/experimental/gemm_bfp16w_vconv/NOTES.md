@@ -25,3 +25,8 @@ with `OPENFISH_NPU_GEMM_ARTIFACTS=~/p0/exp/gemm_bfp16w_vconv/artifacts/gemm_bfp1
   (`~/custom-profiling-logs/2026-12-24_111955_exp-vconv_50/`): inference **35.88 s** (default 37.21), basecalls
   50/50 identical to the default. bfp16w NPU kernel time 8.51 -> 5.92 s (fc1 4.43 -> 3.05, wqkv 1.66 -> 1.02,
   fc2 1.30 -> 1.12, out_proj 0.56 -> 0.35, crf 0.49 -> 0.34).
+
+## 2026-12-24 — promoted to the default (openfish e12d053's parent, slorado e12d053)
+The change is now in `kernels/gemm_bfp16w/mm_bf16_x_bfp16.cc` (UPSTREAM.md there records it); the default kernel
+set `artifacts/gemm_bfp16w_tuned` is rebuilt from it. This folder stays as the record of the experiment (its copy
+is the same code except the ktrace.h include path). See `../README.md` "Promoted to the default".
