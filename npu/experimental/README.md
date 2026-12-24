@@ -125,6 +125,7 @@ alongside the iGPU, which faster kernels help.
 | rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **promoted 12-24 (R47)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.7 s |
 | add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **blocked 12-24**: wrong output with two per-row input loads per iteration (compiler / DSL data movement); also not faster as a kernel |
 | gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
+| gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -235,3 +236,12 @@ Branch npu-exp-microkernels, slorado ee5f69e / openfish 0b4d997. Check run with 
 
 Rollback: `OPENFISH_NPU_ARTIFACTS_ROPE=` (empty) goes back to `artifacts/rope_d64.elf` (8,192 rows, upstream design);
 R46 measured that path with this binary at 25.06 s, identical. Old binaries: `~/p0/bin/default-2026-12-24-r45/`.
+
+## C and D from the 22.7 s default — 2026-12-24 (R48)
+
+| item | what was done | result |
+|---|---|---|
+| C GEMM L2 load overlap | `gemm_bfp16w_l2pp`: two L2 A/B sets, K-chunk loop unrolled | **dropped**: the compiled default GEMMs already have two L2 slabs per memtile and two L1 tiles per core (aie.air.mlir), i.e. mlir-air already double-buffers both levels. The manual version runs out of shim DMA channels. The 34-38% waiting is more likely L2 -> L1 stream bandwidth (an 8 KB A tile per 64-deep K step); the lever is fewer bytes per multiply (item E), not overlap |
+| D wqkv + rope | `gemm_bfp16w_rope`: rope in the drain (default conversion, then the rope kernel's ops), LUT input per 256-column slab (identity for v), `check.py` vs default wqkv -> rope | **blocked**, never compiled: 4 layouts tried (per-row split, 4 slabs, reordered, pinned to columns 4-7 with a per-row branch). The wqkv design already uses 12 of 16 shim input channels and the LUT stream lands on a 9th logical shim tile; the pinned layout crashes aircc. Way on: the LUT as 64 extra K columns of A (details in `gemm_bfp16w_rope/NOTES.md`) |
+
+No slorado runs for C or D (nothing compiled to run). The default stays R47 (22.7 s).
