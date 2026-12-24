@@ -53,6 +53,7 @@ KERNELS["gemm_bf16_padded"] = dict(KERNELS["gemm_bf16"], folder="gemm_native", a
                                    ops={"conv1": (256, 512), "conv2": (512, 512), "conv3": (768, 512), "conv4": (1280, 512)})
 # experiments (npu/experimental/<name>/): same ops and default settings, traced with --kernel <name>
 KERNELS["gemm_bfp16w_vconv"] = dict(KERNELS["gemm_bfp16w"], kdir="experimental/gemm_bfp16w_vconv", alt=True)
+KERNELS["gemm_bfp16w_aonce"] = dict(KERNELS["gemm_bfp16w"], kdir="experimental/gemm_bfp16w_aonce", alt=True)
 OP_KERNEL = {op: k for k, v in KERNELS.items() if not v.get("alt") for op in v["ops"]}
 REGIONS = sorted({r for v in KERNELS.values() for r in v["regions"]})
 HERD = (4, 4)
