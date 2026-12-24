@@ -376,6 +376,7 @@ def build_module(
                         # columns, B on columns 0-3), and AIR groups shim channels by the memtile they feed, so the
                         # LUT streams have to land on columns whose shim still has one free (4-7).
                         S = tile_m * tile_n
+                        lut0 = lj * (lut_rows * tile_n) + ((li * l2_m) % lut_rows) * tile_n
                         l2_luts = []
                         for b in range(LUT_SPLIT):
                             buf = air.alloc([lut_rpc * S], bf16, scope=seg.private(), column=herd_m - LUT_SPLIT + b,
