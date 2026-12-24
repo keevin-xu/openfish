@@ -71,7 +71,7 @@ from ml_dtypes import bfloat16
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i8
+from air.api.types import bf16, f32, i8, i32
 from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
@@ -212,7 +212,7 @@ def build_module(
 ):
     """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
 
-    openfish: epilogue="silu_mul" (fc1 + silu_mul, from experimental/gemm_bfp16w_silu): each tile_n-wide output
+    openfish: epilogue="rope_a": wqkv + rope (see below). epilogue="silu_mul" (fc1 + silu_mul, from experimental/gemm_bfp16w_silu): each tile_n-wide output
     tile holds [y | gate] (the host interleaves fc1's weight rows per tile_n // 2), the drain herd writes
     silu(gate) * y, and C has n // 2 columns. None = the upstream kernel, unchanged.
     """
@@ -224,7 +224,14 @@ def build_module(
     assert tile_m % (2 * r) == 0
     assert tile_n % (2 * t) == 0
     assert tile_k_l1 % s == 0
-    assert epilogue in (None, "silu_mul")
+    assert epilogue in (None, "silu_mul", "rope_a")
+    # openfish: epilogue="rope_a" (wqkv + rope, promoted 2026-12-24 from experimental/gemm_bfp16w_ropea): k is
+    # K + 2 * tile_k_l1 (A' = [x | rope table row | zeros], B' = weights + two zero K chunks whose bfp16 exponent bytes
+    # mark the step: 1 rotate, 2 plain, 3 skip; built by the host, see mm_bf16_x_bfp16.cc). The marked K step copies
+    # the table tile into a segment-lifetime L1 buffer (like acc) and sets a flag; the drain rotates q / k tiles.
+    rope = epilogue == "rope_a"
+    if rope:
+        assert tile_n == tile_k_l1, "rope_a: the table tile (tile_m x tile_k_l1) must match the output tile (one head)"
     half = 2 if epilogue == "silu_mul" else 1  # output columns per accumulator column
     assert (tile_n // half) % t == 0
 
@@ -244,9 +251,12 @@ def build_module(
     C = air.tensor([m, n // half], bf16)
 
     zero_acc = air.extern("zero_vectorized_f32_mn", link_with=KERNEL_OBJ_NAME)
-    matmul = air.extern("matmul_bf16_x_bfp16_packed_f32", link_with=KERNEL_OBJ_NAME)
+    matmul = air.extern(
+        "matmul_bf16_x_bfp16_lut_f32" if rope else "matmul_bf16_x_bfp16_packed_f32", link_with=KERNEL_OBJ_NAME
+    )
     to_bf16 = air.extern(
-        "f32_silu_mul_to_bf16_mn" if half == 2 else "f32_to_bf16_mn", link_with=KERNEL_OBJ_NAME
+        "f32_rope_to_bf16_mn" if rope else "f32_silu_mul_to_bf16_mn" if half == 2 else "f32_to_bf16_mn",
+        link_with=KERNEL_OBJ_NAME,
     )
 
     with air.launch(
@@ -282,6 +292,10 @@ def build_module(
                         bf16,
                         scope=seg.shared(),
                     )
+
+                    if rope:
+                        lut = air.alloc([herd_m, herd_n, tile_m * tile_k_l1], bf16, scope=seg.shared())
+                        flag = air.alloc([herd_m, herd_n, 16], i32, scope=seg.shared())
 
                     row, col = li * l2_m, lj * l2_n
                     n_outer = lj * herd_n
@@ -351,7 +365,10 @@ def build_module(
                                         .transpose(0, 1, 2, 4, 3, 5),
                                     )
                                     ops.load(l1_b, l2_b[ty, j, :])
-                                    matmul(l1_a, l1_b, acc)
+                                    if rope:
+                                        matmul(l1_a, l1_b, acc, lut, flag)
+                                    else:
+                                        matmul(l1_a, l1_b, acc)
 
                     with air.herd(
                         [range(herd_m), range(herd_n)],
@@ -361,7 +378,10 @@ def build_module(
 
                         @drain_herd.body
                         def _(tx, ty):
-                            to_bf16(acc, drain)
+                            if rope:
+                                to_bf16(acc, lut, flag, drain)
+                            else:
+                                to_bf16(acc, drain)
                             # The inverse walk: put the M axes back outside the
                             # N ones. The 6-D form is deliberate -- it lets the
                             # BD optimizer collapse (m_b, m_i) into a single

@@ -195,6 +195,71 @@ void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
 }
 #endif // OPENFISH_EPILOGUE_SILU_MUL
 
+#ifdef OPENFISH_EPILOGUE_ROPE_A
+// openfish: wqkv + rope with the rope table carried in A (promoted 2026-12-24 from experimental/gemm_bfp16w_ropea).
+// A' = [x | table row] (K + DIM_K columns), B' = the weights + one extra K chunk of zero mantissas whose bfp16 shared
+// exponent bytes are a marker: ROPEA_MARK_ROT (q / k column tiles) or ROPEA_MARK_PLAIN (v). Real weights never pack
+// to those exponents (a block's exponent is its largest element's; all-zero blocks pack to 0). In the marked K step
+// the A tile is this core's table tile: no multiply (the accumulator is untouched, so the sum is the default one),
+// copy it to `lut` and set `flag`; the drain then rotates (flag 1) or only converts (flag 0).
+#define ROPEA_MARK_ROT 1
+#define ROPEA_MARK_PLAIN 2
+#define ROPEA_MARK_SKIP 3  // a padding K step (keeps the K-step count even: an odd count makes the L1 ping-pong
+                           // allocate a third A / B tile, which does not fit L1)
+#ifndef ROPE_ROUNDING
+#define ROPE_ROUNDING aie::rounding_mode::floor
+#endif
+void matmul_bf16_x_bfp16_lut_f32(bfloat16 *pA, uint8_t *pB_bytes, float *pC, bfloat16 *lut, int32_t *flag) {
+  const uint8_t e0 = pB_bytes[0];
+  if (e0 == ROPEA_MARK_SKIP && pB_bytes[9] == e0) return;
+  if ((e0 == ROPEA_MARK_ROT || e0 == ROPEA_MARK_PLAIN) && pB_bytes[9] == e0) {
+    if (e0 == ROPEA_MARK_ROT) {
+      for (unsigned i = 0; i < DIM_M * DIM_K; i += 32)
+        aie::store_v(lut + i, aie::load_v<32>(pA + i));
+    }
+    flag[0] = e0 == ROPEA_MARK_ROT;
+    return;
+  }
+  matmul_bf16_x_bfp16_packed_f32(pA, pB_bytes, pC);
+}
+
+// src / dst: [DIM_N/8][DIM_M/8][8][8] (the drain layout); lut: the L1 A layout [DIM_M/8][DIM_K/8][8][8] of the table
+// tile (column d = [cos 0..31 | sin 0..31]). Element (m, n) of a block sits at the same inner offset in both. The
+// tile is one head (DIM_N = DIM_K = 64): column n pairs with n + 32. First the default output conversion, then
+// kernels/rope's per-element ops (rope_rows.cc) on those bf16 values.
+void f32_rope_to_bf16_mn(float *src, bfloat16 *lut, int32_t *flag, bfloat16 *dst) {
+  KTRACE_BEGIN(OUT_CONVERT);
+  static_assert(DIM_N == DIM_K && DIM_N % 16 == 0, "the tile must be one head: DIM_N == DIM_K (head_dim)");
+  constexpr unsigned VW = 16, MB = DIM_M / 8, NB = DIM_N / 8, HB = NB / 2, KB = DIM_K / 8;
+  ::aie::set_rounding(round_mode);
+  f32_to_bf16_mn_impl<DIM_M, DIM_N>(src, dst);
+  if (flag[0]) {
+    ::aie::set_rounding(ROPE_ROUNDING);
+    for (unsigned mb = 0; mb < MB; ++mb) {
+      for (unsigned nb = 0; nb < HB; ++nb) {
+        bfloat16 *p1 = dst + (nb * MB + mb) * 64;
+        bfloat16 *p2 = dst + ((nb + HB) * MB + mb) * 64;
+        const bfloat16 *pc = lut + (mb * KB + nb) * 64;
+        const bfloat16 *ps = lut + (mb * KB + nb + HB) * 64;
+        for (unsigned v = 0; v < 64; v += VW) {
+          ::aie::vector<bfloat16, VW> x1 = ::aie::load_v<VW>(p1 + v);
+          ::aie::vector<bfloat16, VW> x2 = ::aie::load_v<VW>(p2 + v);
+          ::aie::vector<bfloat16, VW> cos_v = ::aie::load_v<VW>(pc + v);
+          ::aie::vector<bfloat16, VW> sin_v = ::aie::load_v<VW>(ps + v);
+          ::aie::vector<bfloat16, VW> out1 =
+              ::aie::sub(::aie::mul(x1, cos_v), ::aie::mul(x2, sin_v));
+          ::aie::vector<bfloat16, VW> out2 =
+              ::aie::add(::aie::mul(x1, sin_v), ::aie::mul(x2, cos_v));
+          ::aie::store_v(p1 + v, out1);
+          ::aie::store_v(p2 + v, out2);
+        }
+      }
+    }
+  }
+  KTRACE_END(OUT_CONVERT);
+}
+#endif // OPENFISH_EPILOGUE_ROPE_A
+
 void f32_to_bf16_mn(float *src, bfloat16 *dst) {
   KTRACE_BEGIN(OUT_CONVERT);
   ::aie::set_rounding(round_mode);

@@ -294,6 +294,11 @@ struct gemm_kernel_t {
     std::string method;
     uint64_t m = 0, k = 0, n = 0;
     uint64_t out_n = 0;                  // output columns: n, or fewer with a fused epilogue (manifest "out_n")
+    std::string epilogue;                // manifest "epilogue": "", "silu_mul", "rope_a"
+    // rope_a (wqkv + rope, rope table carried in A): A' = [x (k) | table row | zeros] has k_ext columns; the table row
+    // of A' row r is r % lut_rows (launches are lut_rows-aligned); column tiles below rope_cols are rotated
+    uint64_t k_ext = 0, lut_rows = 0, rope_cols = 0;
+    bool zc_a_table = false;             // rope_a: the table columns are in zc_a
     uint64_t tile_n = 0, tile_k_l1 = 0;  // bfp16w weight packing
     xrt::device device;
     xrt::elf elf;
@@ -316,11 +321,15 @@ struct gemm_kernel_t {
           k(std::stoull(manifest_field(json, "k"))),
           n(std::stoull(manifest_field(json, "n"))),
           out_n(json.find("\"out_n\"") == std::string::npos ? n : std::stoull(manifest_field(json, "out_n"))),
+          epilogue(json.find("\"epilogue\"") == std::string::npos ? "" : manifest_field(json, "epilogue")),
+          k_ext(json.find("\"k_ext\"") == std::string::npos ? k : std::stoull(manifest_field(json, "k_ext"))),
+          lut_rows(json.find("\"lut_rows\"") == std::string::npos ? 0 : std::stoull(manifest_field(json, "lut_rows"))),
+          rope_cols(json.find("\"rope_cols\"") == std::string::npos ? 0 : std::stoull(manifest_field(json, "rope_cols"))),
           device(0),
           elf(path),
           ctx(device, elf),
           kernel(ctx, manifest_field(json, "kernel_name")),
-          bo_a(xrt::ext::bo(device, m * k * sizeof(uint16_t))),
+          bo_a(xrt::ext::bo(device, m * k_ext * sizeof(uint16_t))),
           a(bo_a.map<uint16_t *>()),
           run(kernel) {
         run.set_arg(0, bo_a);
@@ -614,12 +623,37 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
         parallel_for(K * N, g_threads, [&](uint64_t lo, uint64_t hi) {
             for (uint64_t i = lo; i < hi; ++i) wr[i] = bf16_to_f32(f32_to_bf16(weight[i]));
         });
+        // rope_a: weights [N, k_ext] = [weight | zeros], packed, then the two zero K chunks' exponent bytes marked
+        // (1: rotate this column tile, 2: plain, 3: skip; real weights never pack to these exponents). Mantissas stay 0.
+        const bool ropea = g.epilogue == "rope_a";
+        const uint64_t KP = ropea ? g.k_ext : K;
+        if (ropea) {
+            if (g.k_ext != K + 2 * g.tile_k_l1) throw std::runtime_error("rope_a: manifest k_ext != K + 2 * tile_k_l1");
+            std::vector<float> we(N * KP, 0.0f);
+            for (uint64_t r = 0; r < N; ++r) std::memcpy(&we[r * KP], &wr[r * K], K * sizeof(float));
+            wr.swap(we);
+        }
         const uint64_t nb = N / g.tile_n;
-        xrt::bo bo_b = xrt::ext::bo(g.device, nb * (K / g.tile_k_l1) * npu_bfp16::tile_bytes(g.tile_n, g.tile_k_l1));
+        const uint64_t tb = npu_bfp16::tile_bytes(g.tile_n, g.tile_k_l1), kbs = KP / g.tile_k_l1;
+        xrt::bo bo_b = xrt::ext::bo(g.device, nb * kbs * tb);
         uint8_t *b = bo_b.map<uint8_t *>();
         parallel_for(nb, std::min<int>(g_threads, (int)nb), [&](uint64_t lo, uint64_t hi) {
-            npu_bfp16::pack_weight(wr.data(), N, K, g.tile_n, g.tile_k_l1, b, lo, hi, mode);
+            npu_bfp16::pack_weight(wr.data(), N, KP, g.tile_n, g.tile_k_l1, b, lo, hi, mode);
         });
+        if (ropea) {
+            for (uint64_t j = 0; j < nb; ++j) {
+                uint8_t *rot = b + (j * kbs + K / g.tile_k_l1) * tb, *skip = rot + tb;
+                for (uint64_t i = 0; i < tb; ++i) {
+                    if ((rot[i] != 0 && i % npu_bfp16::kRecordBytes) || (skip[i] != 0 && i % npu_bfp16::kRecordBytes)) {
+                        throw std::runtime_error("rope_a: marked K chunks have nonzero mantissas");
+                    }
+                }
+                for (uint64_t i = 0; i < tb; i += npu_bfp16::kRecordBytes) {
+                    rot[i] = j * g.tile_n < g.rope_cols ? 1 : 2;
+                    skip[i] = 3;
+                }
+            }
+        }
         bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         w = g.weights.emplace(weight, bo_b).first;
     }
@@ -663,8 +697,8 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
         npu_stats_t *sp = nullptr;
         gemm_kernel_t &g = gemm_prepare(op, weight, K, N, sp);
         npu_stats_t &stats = *sp;
-        if (g.out_n != g.n) {
-            throw std::runtime_error("GEMM with a fused epilogue (out_n != n) is only supported on the zero-copy path");
+        if (g.out_n != g.n || !g.epilogue.empty()) {
+            throw std::runtime_error("GEMM with a fused epilogue is only supported on the zero-copy path");
         }
         gemm_bind_host(g);
 
@@ -1265,6 +1299,38 @@ uint64_t npu_gemm_out_n(const char *op, uint64_t K, uint64_t N) {
     }
 }
 
+// rope_a: op's K x N GEMM kernel has the rope epilogue (wqkv + rope): returns its table rows (lut_rows), else 0.
+uint64_t npu_gemm_rope_rows(const char *op, uint64_t K, uint64_t N) {
+    try {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        if (json.find("\"epilogue\"") == std::string::npos || manifest_field(json, "epilogue") != "rope_a") return 0;
+        const uint64_t rows = std::stoull(manifest_field(json, "lut_rows"));
+        static std::unordered_map<std::string, bool> told;
+        if (!told[op]) {
+            fprintf(stderr, "[nn_npu] %s: GEMM %lux%lu has the rope epilogue (rope_a: table in A, %lu rows, columns < %s rotated)\n",
+                    op, (unsigned long)K, (unsigned long)N, (unsigned long)rows, manifest_field(json, "rope_cols").c_str());
+            told[op] = true;
+        }
+        return rows;
+    } catch (const std::exception &e) {
+        return 0;
+    }
+}
+
+// rope_a: the [rows, cols] fp32 table of [cos | sin] (row = position) for op's fused GEMM, kept as bf16. Set before the
+// first call; written into the kernel's shared A' buffer once.
+std::unordered_map<std::string, std::vector<uint16_t>> g_rope_tables;
+void npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    auto &t = g_rope_tables[op];
+    if (!t.empty()) return;
+    t.resize(rows * cols + 2);
+    t[0] = (uint16_t)rows;  // header: rows, cols (both < 65536)
+    t[1] = (uint16_t)cols;
+    for (uint64_t i = 0; i < rows * cols; ++i) t[2 + i] = f32_to_bf16(table[i]);
+}
+
 int npu_zerocopy_enabled(const char *op) {
     static const std::vector<std::string> ops = [] {
         std::vector<std::string> v;
@@ -1365,8 +1431,31 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                                          : "bf16 output requested but the GEMM ELF is f32-out (set OPENFISH_NPU_GEMM_OUT=f32)");
         }
         // ON = output columns (N, or N / 2 for the fc1 + silu_mul epilogue: manifest "out_n")
-        const uint64_t m = g.m, ON = g.out_n, eb = sizeof(Out), a_bytes = m * K * sizeof(uint16_t), c_bytes = m * ON * eb;
+        // rope_a: A' rows are KA = k_ext columns (x, then the table row and zeros, written once below)
+        const bool ropea = g.epilogue == "rope_a";
+        const uint64_t KA = ropea ? g.k_ext : K;
+        const uint64_t m = g.m, ON = g.out_n, eb = sizeof(Out), a_bytes = m * KA * sizeof(uint16_t), c_bytes = m * ON * eb;
         shared_ensure(g.zc_a, g.device, a_bytes);
+        if (ropea) {
+            if (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows) {
+                throw std::runtime_error("rope_a: rows (" + std::to_string(rows) + ") and m must be multiples of lut_rows");
+            }
+            if (!g.zc_a_table) {
+                auto it = g_rope_tables.find(op);
+                if (it == g_rope_tables.end()) throw std::runtime_error("rope_a: no rope table set (npu_gemm_set_rope_table)");
+                const auto &t = it->second;
+                const uint64_t trows = t[0], tcols = t[1], E = KA - K;
+                if (trows != g.lut_rows || tcols != g.tile_n || E != 2 * tcols) {
+                    throw std::runtime_error("rope_a: table shape does not match the kernel (lut_rows x tile_n)");
+                }
+                std::vector<uint16_t> ext(m * E, 0);  // [table row | zeros] per row
+                for (uint64_t r = 0; r < m; ++r) std::memcpy(&ext[r * E], &t[2 + (r % trows) * tcols], tcols * sizeof(uint16_t));
+                hip_copy_2d_async(bytes_at(g.zc_a, K * sizeof(uint16_t)), KA * sizeof(uint16_t), ext.data(), E * sizeof(uint16_t),
+                                  E * sizeof(uint16_t), m);
+                hip_sync();
+                g.zc_a_table = true;
+            }
+        }
         shared_buf_t &zo = f32 ? g.zc_c32 : g.zc_c16;
         shared_ensure(zo, g.device, c_bytes);
         gemm_bind_host(g);  // the output this call does not read stays host-mapped (fused-cast has both)
@@ -1380,8 +1469,17 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_SCOPE("launch");
             auto t1 = clock_type::now();
             TRACE_PUSH("ph:in");
-            hip_copy_async(g.zc_a.dptr, dx + begin * K, count * K * sizeof(uint16_t));
-            if (count < m) hip_memset_async(bytes_at(g.zc_a, count * K * sizeof(uint16_t)), 0, (m - count) * K * sizeof(uint16_t));
+            if (ropea) {  // x rows into A' (pitch KA); the table columns stay
+                hip_copy_2d_async(g.zc_a.dptr, KA * sizeof(uint16_t), dx + begin * K, K * sizeof(uint16_t), K * sizeof(uint16_t),
+                                  count);
+                if (count < m) {
+                    hip_memset_2d_async(bytes_at(g.zc_a, count * KA * sizeof(uint16_t)), KA * sizeof(uint16_t), 0,
+                                        K * sizeof(uint16_t), m - count);
+                }
+            } else {
+                hip_copy_async(g.zc_a.dptr, dx + begin * K, count * K * sizeof(uint16_t));
+                if (count < m) hip_memset_async(bytes_at(g.zc_a, count * K * sizeof(uint16_t)), 0, (m - count) * K * sizeof(uint16_t));
+            }
             guard_arm_dev(zo, c_bytes);
             TRACE_POP();
             hip_sync();

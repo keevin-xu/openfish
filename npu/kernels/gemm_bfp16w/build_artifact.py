@@ -9,6 +9,9 @@ Backend settings: the example's common_kwargs, with output_format elf.
 --epilogue silu_mul (fc1 + silu_mul fused, promoted 2026-12-24 from experimental/gemm_bfp16w_silu): C has N/2 columns,
 out = silu(gate) * y; the manifest gets epilogue / out_n and slorado (TxModel) interleaves fc1's
 weight rows per tile_n/2 when openfish_npu_gemm_out_n() reports N/2. File gemm_bfp16w_silu_*.elf.
+--epilogue rope_a (wqkv + rope fused, promoted 2026-12-24 from experimental/gemm_bfp16w_ropea): the kernel is built at
+K + 2 * tile_k_l1 (A' = [x | rope table row | zeros]; B' = weights + two marked zero K chunks, see the manifest), C is
+q / k rotated + v; nn_npu builds A' and B', TxModel skips rotary_emb. File gemm_bfp16w_ropea_*.elf.
 """
 import argparse
 import hashlib
@@ -31,7 +34,9 @@ ap.add_argument("--tile-m", type=int, default=64)
 ap.add_argument("--tile-n", type=int, default=64)
 ap.add_argument("--tile-k-l1", type=int, default=128)
 ap.add_argument("--tile-k-l2", type=int, default=None, help="default K")
-ap.add_argument("--epilogue", choices=["none", "silu_mul"], default="none")
+ap.add_argument("--epilogue", choices=["none", "silu_mul", "rope_a"], default="none")
+ap.add_argument("--lut-rows", type=int, default=1024, help="rope_a: rows of the rope table (SUP T); launches T-aligned")
+ap.add_argument("--rope-cols", type=int, default=1024, help="rope_a: leading output columns rotated (q, k)")
 args = ap.parse_args()
 
 TILE = dict(tile_m=args.tile_m, tile_k_l2=args.tile_k_l2 or args.k, tile_k_l1=args.tile_k_l1, tile_n=args.tile_n,
@@ -41,26 +46,36 @@ assert K <= 2048, "tile_k_l2 = K is only exercised upstream up to K = 2048"
 
 default_tiles = (TILE["tile_m"], TILE["tile_n"], TILE["tile_k_l1"], TILE["tile_k_l2"]) == (64, 64, 128, K)
 silu = args.epilogue == "silu_mul"
+ropea = args.epilogue == "rope_a"
+# rope_a: the kernel's K is K + 2 * tile_k_l1 (A' = [x | table row | zeros]); the manifest keeps the real K (nn_npu looks
+# kernels up by the op's shape) and records k_ext
+K_EXT = K + 2 * TILE["tile_k_l1"] if ropea else K
+if ropea:
+    assert TILE["tile_n"] == TILE["tile_k_l1"], "rope_a: tile_n must equal tile_k_l1 (one head)"
+    assert K_EXT % TILE["tile_k_l2"] == 0 and (TILE["tile_k_l2"] // TILE["tile_k_l1"]) % 2 == 0, \
+        "rope_a: tile_k_l2 must split K + 2 * tile_k_l1 into an even number of K steps (an odd count overflows L1)"
+    assert M % args.lut_rows == 0
 build = KDIR / ((f"build_m{M}_k{K}_n{N}" if default_tiles else
                  f"build_m{M}_k{K}_n{N}_tm{TILE['tile_m']}_tn{TILE['tile_n']}_k1{TILE['tile_k_l1']}_k2{TILE['tile_k_l2']}")
-                + ("_silu" if silu else ""))
+                + ("_silu" if silu else "_ropea" if ropea else ""))
 subprocess.run(["make", "-s", "-C", str(KDIR), "compile-kernel", f"BUILD_DIR={build.name}",
                 f"TILE_M={TILE['tile_m']}", f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}"]
-               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_SILU_MUL"] if silu else []), check=True)
+               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_SILU_MUL"] if silu else [])
+               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_ROPE_A"] if ropea else []), check=True)
 os.chdir(build)
 
 from air.backend.xrt import XRTBackend  # noqa: E402
 import matmul_bf16_x_bfp16 as mm  # noqa: E402
 
-module = mm.build_module(M, K, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
-                         TILE["herd_m"], TILE["herd_n"], epilogue="silu_mul" if silu else None)
+module = mm.build_module(M, K_EXT, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
+                         TILE["herd_m"], TILE["herd_n"], epilogue=None if args.epilogue == "none" else args.epilogue)
 backend = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                      instance_name="matmul_bf16_x_bfp16")
 artifact = backend.compile(module)
 
 out = Path(args.out_dir)
 out.mkdir(parents=True, exist_ok=True)
-name = f"gemm_bfp16w{'_silu' if silu else ''}_m{M}_k{K}_n{N}.elf"
+name = f"gemm_bfp16w{'_silu' if silu else '_ropea' if ropea else ''}_m{M}_k{K}_n{N}.elf"
 shutil.copyfile(artifact.output_binary, out / name)
 manifest = {
     "kernel": "gemm_bf16_x_bfp16", "method": "bfp16w", "mmul": "bfp16ebs8-weights", "file": name, "format": "elf",
@@ -70,6 +85,11 @@ manifest = {
     "args": "A_bf16,B_bfp16ebs8_packed,C_bf16" + (" (N/2 columns)" if silu else ""),
     **({"epilogue": "silu_mul", "out_n": N // 2, "weight_rows": f"interleaved [y | gate] per {TILE['tile_n'] // 2}"}
        if silu else {}),
+    **({"epilogue": "rope_a", "k_ext": K_EXT, "lut_rows": args.lut_rows, "rope_cols": args.rope_cols,
+        "a_layout": f"[m, {K_EXT}] = [x (K) | rope table row (row % lut_rows): cos {TILE['tile_n'] // 2} | sin "
+                    f"{TILE['tile_n'] // 2} | {TILE['tile_k_l1']} zeros]",
+        "b_layout": "weights + 2 zero K chunks; exponent bytes: chunk K/tk: 1 (column tile < rope_cols) or 2; chunk "
+                    "K/tk + 1: 3"} if ropea else {}),
     "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
 }
 (out / f"gemm_k{K}_n{N}.json").write_text(json.dumps(manifest, indent=2) + "\n")
