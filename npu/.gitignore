@@ -7,3 +7,4 @@ air_project/
 __pycache__/
 test/fixtures/
 kernels/*/build_*/
+experimental/*/build*/
