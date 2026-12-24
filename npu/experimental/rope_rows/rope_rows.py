@@ -27,7 +27,7 @@ def build_module(rows, head_dim, herd_x=8, rows_per_dma=32, dtype=bf16):
     dst = air.tensor([total], dtype)
     rope = air.extern("rope_rows", link_with="rope.o", scalars=[i32, i32])
 
-    with air.launch(name="rope_rows") as launch:
+    with air.launch(name="rope_blocks") as launch:  # not "rope_rows": that is the extern
 
         @launch.body
         def _():

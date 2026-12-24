@@ -17,12 +17,15 @@ from air.api.types import bf16, f32
 EPS = 1e-5
 
 
-def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
+def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8, chunk=0):
+    """chunk > 0: the row loop as (rows_per_tile // chunk) x chunk nested loops (DMA repeat counts are limited to 255)."""
     if N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
     if M % herd_x:
         raise ValueError(f"M ({M}) must be divisible by herd_x ({herd_x})")
     rows_per_tile = M // herd_x
+    if chunk and rows_per_tile % chunk:
+        raise ValueError(f"rows per tile ({rows_per_tile}) must be divisible by chunk ({chunk})")
 
     X = air.tensor([M, N], dtype)  # residual stream
     Y = air.tensor([M, N], dtype)  # sublayer output
@@ -47,8 +50,7 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
 
                     ops.load(weight, W[:])
 
-                    for it in air.sequential(rows_per_tile):
-                        r = it + tx * rows_per_tile
+                    def row_body(r):
                         ops.load(xrow, X[r : r + 1, :])
                         ops.load(yrow, Y[r : r + 1, :])
 
@@ -61,8 +63,16 @@ def build_launch(M, N, alpha, dtype=bf16, vector=16, herd_x=8):
 
                         ops.store(out, O[r : r + 1, :])
 
+                    if chunk:
+                        for c in air.sequential(rows_per_tile // chunk):
+                            for it in air.sequential(chunk):
+                                row_body(it + c * chunk + tx * rows_per_tile)
+                    else:
+                        for it in air.sequential(rows_per_tile):
+                            row_body(it + tx * rows_per_tile)
+
     return launch
 
 
-def build_module(M, N, alpha, herd_x=8, target="npu2"):
-    return build_launch(M, N, alpha, bf16, 16, herd_x).build(target=target)
+def build_module(M, N, alpha, herd_x=8, chunk=0, target="npu2"):
+    return build_launch(M, N, alpha, bf16, 16, herd_x, chunk).build(target=target)

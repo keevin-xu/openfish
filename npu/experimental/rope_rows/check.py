@@ -56,7 +56,7 @@ def worker(name, d, dump):
     else:
         from rope_rows import build_module
         module = build_module(m, D, herd_x=8, rows_per_dma=rpd).build(target="npu2")
-        inst = "rope_rows"
+        inst = "rope_blocks"
     rows, lut, _ = data(dump)
     x = rows.astype(bfloat16)
     lut_l = np.tile(lut, (m // LUT_ROWS, 1)).astype(bfloat16).reshape(-1)
