@@ -29,3 +29,8 @@ Gate: `check.py` (real layer-0 q / k rows, 262,144 x 64, bit-identical to the de
     **22.87 s** (25.06), basecalls **50/50 identical**; rotary_emb 3.87 -> 1.50 s; rope 9,216 -> 288 launches, kernel
     2.47 -> 0.54 s, host in 0.73 -> 0.61, host out 0.54 -> 0.19 s; peak RAM 1.70 -> 1.49 GB.
 Not promoted. Left in rotary_emb (1.5 s): the iGPU's q / k permute + bf16 cast and the copy back (host in 0.61 s).
+
+## 2026-12-24 — promoted (R47)
+Moved into `kernels/rope` (`--rows-per-dma 32 --rows 262144 --lut-rows 8192` -> `artifacts/rope_rows/`), default.env
+`OPENFISH_NPU_ARTIFACTS_ROPE`. Kernel object and MLIR identical to this experiment's build. Check run with nothing set
+(`2026-12-24_202950_default_check_r47`): 22.73 s, basecalls 50/50 identical to R45. This folder stays as the record.

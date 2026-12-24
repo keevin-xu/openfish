@@ -122,7 +122,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bf16_convpad | conv's native GEMM built at the real conv K and N instead of padding to 256 / 512 (step 2) | **promoted 12-24**: conv 4.5x, slorado 37.2 -> 32.4 s; both experiments 29.7 s, basecalls identical |
 | gemm_bfp16w_aonce | step 4 (microkernel part): convert each call's A tile to bfp16 once into an L1 scratch | **rejected 12-24**: bit-identical but 0.55-0.62x (the in-loop conversions were already hidden in VLIW slots) |
 | gemm_bfp16w_silu | step 5: fc1 + silu_mul in one GEMM (silu_mul epilogue, fc1 weight rows interleaved per 32) | **promoted 12-24 (R45)**: bit-identical, slorado 29.6 -> 25.0 s |
-| rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **win 12-24 (R46)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.9 s; not promoted |
+| rope_rows | A: rope with blocks of 32 rows per DMA / call, 262,144 rows per launch (LUT repeated by nn_npu) | **promoted 12-24 (R47)**: bit-identical, rope 9,216 -> 288 launches, slorado 25.1 -> 22.7 s |
 | add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **blocked 12-24**: wrong output with two per-row input loads per iteration (compiler / DSL data movement); also not faster as a kernel |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
@@ -217,3 +217,20 @@ R45; this also settles the R45 check's 26.7 s as noise).
 | A rope rows per launch | `rope_rows`: a block-of-rows rope microkernel (32 rows per DMA and call instead of 1), 262,144 rows per launch, nn_npu repeats the 8,192-row LUT (`lut_rows`), selected by `OPENFISH_NPU_ARTIFACTS_ROPE` | **22.87 s** (from 25.06), basecalls 50/50 identical; standalone 259 -> 52 us per 8,192 rows (bit-identical); rotary_emb 3.87 -> 1.50 s; peak RAM 1.70 -> 1.49 GB |
 | B residual + rmsnorm | `add_rmsnorm` DSL kernel (axpy's fma + weighted_rms_norm) | **blocked**: output wrong whenever a row iteration loads two input rows (one load is correct); 8,192 rows per launch does not compile (DMA repeat 511 > 255); 3 input streams per core exceed the shim channels; and no variant was faster than the two kernels it replaces. Details and ways on in `add_rmsnorm/NOTES.md` |
 
+
+## Promoted to the default — 2026-12-24 (A, rope_rows; R47)
+
+Branch npu-exp-microkernels, slorado ee5f69e / openfish 0b4d997. Check run with nothing set
+(`~/custom-profiling-logs/2026-12-24_202950_default_check_r47/`): basecalls **50/50 identical** to R45; inference
+**22.73 s** (R45 quiet: 25.06 s), wall 23.42 s, rotary_emb 1.53 s, peak RAM 1.49 GB.
+
+| what | where | before -> after |
+|---|---|---|
+| block-of-rows rope design | `kernels/rope/`: `rope_rows.cc`, `rope_rows.py` (copied unchanged from `experimental/rope_rows`), Makefile `KERNEL_SRC` (default `rope_halfsplit.cc`), `build_artifact.py --rows-per-dma / --lut-rows` | upstream files and the default rope build unchanged; on the server the new kernel object and MLIR (air.mlir, placed / aie / npu) are identical to the experiment's |
+| default rope kernel | `artifacts/rope_rows/` (server; `build_artifacts.sh`, `ROPE_ROWS=0` skips it) | new folder, 1 ELF (rope_d64, m 262,144, rows_per_dma 32, lut_rows 8,192; 3c9754dd) |
+| nn_npu | per-op folder `OPENFISH_NPU_ARTIFACTS_<OP>`, LUT period from manifest `lut_rows` (openfish 820f89a, R46) | default path unchanged without the setting |
+| default settings | `configs/default.env` | `OPENFISH_NPU_ARTIFACTS_ROPE=$ART/rope_rows` |
+| default binaries rebuilt at slorado ee5f69e | `~/p0/bin/default/` | rocm-npu 344bbd36 -> de2c04e0 (= the R46 exp-rope binary), trace 73690f3e, cpu 85ce70cb (unchanged) |
+
+Rollback: `OPENFISH_NPU_ARTIFACTS_ROPE=` (empty) goes back to `artifacts/rope_d64.elf` (8,192 rows, upstream design);
+R46 measured that path with this binary at 25.06 s, identical. Old binaries: `~/p0/bin/default-2026-12-24-r45/`.
