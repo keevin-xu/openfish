@@ -62,7 +62,7 @@ Only kernels with a C++ microkernel can be marked. "Used by the default" = `conf
 
 | kernel | used by the default for | microkernel file | regions | status |
 |---|---|---|---|---|
-| **gemm_bfp16w** | fc1, fc2, wqkv, out_proj, upsample, crf (`artifacts/gemm_bfp16w_tuned`) | `kernels/gemm_bfp16w/mm_bf16_x_bfp16.cc` | `MATMUL` (`matmul_bf16_x_bfp16_packed_f32`), `OUT_CONVERT` (`f32_to_bf16_mn`), `ZERO` (`zero_vectorized_f32_mn`) | to do (no markers today) |
+| **gemm_bfp16w** | fc1, fc2, wqkv, out_proj, upsample, crf (`artifacts/gemm_bfp16w_tuned`) | `kernels/gemm_bfp16w/mm_bf16_x_bfp16.cc` | `MATMUL` (`matmul_bf16_x_bfp16_packed_f32`), `MM_KLOOP` (the K loop inside it), `OUT_CONVERT` (`f32_to_bf16_mn`), `ZERO` (`zero_vectorized_f32_mn`) | **done 12-24** (fc1 traced; results below) |
 | **gemm_bf16** (native, fused-cast) | conv (`artifacts/gemm_native`) | `kernels/gemm_bf16/mm_aie2p.cc` (+ `zero.cc`) | `MATMUL` (`matmul_vectorized_2x2_mmul`), `ZERO` (`zero_f32_mn`), `OUT_CONVERT` (`f32_to_bf16_mn` / `_n`) | to do (upstream's unconditional `event0/1` around the matmul become the `MATMUL` macros) |
 | **silu_mul** | silu_mul | `kernels/silu_mul/silu_and_mul.cc` | `CALL` (`silu_and_mul_bf16`, whole call) | to do (no markers today) |
 | **rope** | rope | `kernels/rope/rope_halfsplit.cc` | `CALL` (`rope_halfsplit_kernel`) | to do (upstream's unconditional `event0/1` become the `CALL` macros) |
@@ -81,3 +81,37 @@ for these a trace still gives the automatic events per call. **rms_qkv_rope** is
 3. gemm_bf16 (conv), silu_mul, rope. For gemm_bf16 and rope, removing upstream's unconditional markers changes their
    untraced ELFs (two no-op instructions per call fewer): re-run their harnesses and a 50-read slorado check.
 4. Traced variants of the elementwise kernels at fewer columns (silu_mul 8x1 -> 4x1, likewise rope).
+
+## Results
+
+### 2026-12-24 — gemm_bfp16w, fc1, default settings (`~/custom-profiling-logs/ktrace/2026-12-24_101006_gemm_bfp16w_fc1_all/`)
+
+fc1 32768x512x4096, tiles m/n/k_l1/k_l2 64/64/64/256 (artifacts/gemm_bfp16w_tuned), herd 4x4, 12 cores traced, slorado
+802fa21 / openfish 2e31b8a. All 5 launches passed the output check; lock requests per 100k cycles 35.9-36.2 in every
+build (markers do not change the timing); untraced objects byte-identical to before the markers
+(`check_untraced_identical.sh`).
+
+| where a core's cycles go | share | per call |
+|---|---|---|
+| fp32 -> bf16 output conversion (`f32_to_bf16_mn`) | **54.0%** | 24,840 cycles per 64x64 tile = 6.06 per value, vector unit idle |
+| matmul calls | 28.1% | 1,661 cycles for 512 MAC instructions = 3.24 cycles per MAC |
+| ... of which the K loop | 17.9% | 66 cycles per 8 steps (32 MACs) = 2.06 cycles per MAC, vector-active 60% |
+| ... of which partial-sum load/store + setup | 10.2% | 16 vector loads + 16 stores per 2x2 block |
+| zeroing | 1.7% | 775 cycles per tile |
+| outside all of these (locks, buffer waits, AIR loop code) | 16.2% | input port busy 17%; median gap between matmul calls 43 cycles |
+
+Disassembly (none/disasm.txt):
+- `f32_to_bf16_mn`: the example's scalar loop (`vb[j] = (bfloat16)v[j]`) becomes, per value, a vector extract,
+  insert, a whole-register `vconv.bf16.fp32` and an extract/insert of the result: ~6 cycles per value, which is the
+  measured 6.06. The NPU converts 16 values in one `vconv.bf16.fp32`, so a vectorized loop is 256 conversions per tile
+  instead of 4,096 x 6 cycles.
+- matmul K loop (software-pipelined, 6 bundles per step in steady state): 4 `vmac.f`, 1 `vmul.f` (A1 x 1.0, only to
+  move A1 into an accumulator), 2 `vconv.bfp16ebs8.fp32` (A to bfp16; the compiler does merge the duplicates), A loads
+  with built-in bf16->fp32 conversion. With only 8 steps per call the pipeline fill/drain and the 16+16 partial-sum
+  loads/stores per 2x2 block are a large part of each call.
+
+Reading: the biggest single cost in the main GEMM is not the multiply but the output conversion. Vectorizing it is
+step 1 of the microkernel plan (branch npu-exp-microkernels, `experimental/README.md`); for the K = 512 GEMMs (fc1,
+crf, wqkv, out_proj, upsample: 7.2 s of NPU time in the default run) it should cut core time roughly in half
+(estimate). fc2 (K = 2048, k_l1 128) does more multiplying per tile, so its conversion share is smaller (not yet
+traced).

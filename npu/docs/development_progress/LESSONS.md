@@ -69,3 +69,6 @@
 - 2026-12-23: bf16_x_bfp16 GEMM: tile_k_l2 = K (the example's llama setting) is slow at K = 2048; tile_k_l2 512 is
   1.5x faster for fc2. Tile limits on npu2: tile_m x tile_n above 64x64 or tile_k_l1 256 overflow the 64 KB L1;
   tile_k_l1 64 with tile_k_l2 2048 exhausts the 24 BDs per channel.
+- 2026-12-24: in mlir-air's bf16_x_bfp16 GEMM, `f32_to_bf16_mn` (a scalar `vb[j] = (bfloat16)v[j]` loop) takes 54%
+  of each core's cycles at fc1's shape: Peano emits extract/insert + a whole-register vconv per value (~6 cycles each).
+  Measure inside the microkernel (ktrace) before optimizing the multiply; the disassembly explained the trace exactly.

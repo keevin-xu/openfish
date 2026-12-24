@@ -209,3 +209,11 @@ iGPU copies + syncs 11.9 s. Ledger R26 / D31.
   `--report`, `--assemble`. 44 points over fc1/fc2/wqkv/out_proj/upsample; results `bench/gemm_sweep_results.md`.
 - Best per shape: M 32768 (out_proj 65536), tile_k_l1 64 + tile_k_l2 256 (fc2: 128/512). Standalone 1.13-1.84x per call.
 - slorado 50 reads, R38 config + tuned folder: inference 37.13 s (R38 40.59 s), basecalls 50/50 identical to R38.
+
+## 2026-12-24 — microkernel profiler (ktrace), gemm_bfp16w (branch microkernel-profiler)
+- `kernels/common/ktrace.h` (KTRACE_BEGIN/END, one region per build via -DOPENFISH_KTRACE), markers in
+  gemm_bfp16w (MATMUL, MM_KLOOP, OUT_CONVERT, ZERO), `ktrace/ktrace.py` (default settings from the tuned manifests,
+  herd 4x4, one traced launch per region, output check, combined report, disassembly),
+  `ktrace/check_untraced_identical.sh` (untraced objects byte-identical: PASS).
+- fc1: output conversion 54% of core cycles (scalar, 6.06 cycles/value), matmul 28% (K loop 18%), zeroing 2%,
+  other 16%. Results in `ktrace/README.md`.
