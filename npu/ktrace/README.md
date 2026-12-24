@@ -1,0 +1,82 @@
+# ktrace — microkernel profiler (branch microkernel-profiler)
+
+Times what happens **inside** an NPU microkernel call on one core, in NPU clock cycles. The runtime profiler
+(`scripts/profile_run.sh`) times whole runs, ops and launches from the host; this covers the part it cannot see. It is a
+standalone tool: slorado's kernels and runs are never traced.
+
+## How it works
+
+- **Markers.** `event0()` / `event1()` are built-in functions of the NPU compiler (Peano,
+  `llvm-aie/lib/clang/22/include/aie2pintrin.h:58`): one instruction each that fires a hardware signal, timestamped
+  by the core's trace unit. A signal carries no name or value, only which of the two it is and when. So each traced
+  build marks **one region** (event 0 = start, event 1 = end), and the driver records which region that was.
+- **Macros.** `kernels/common/ktrace.h`: `KTRACE_BEGIN(REGION)` / `KTRACE_END(REGION)` stay in the kernel code. They
+  compile to nothing unless the kernel is built with `-DOPENFISH_KTRACE=KT_<REGION>`, and then only that region's pair
+  becomes `event0()` / `event1()`. Default builds have no markers.
+- **Driver.** `ktrace/ktrace.py --kernel <k> --op <op> --region <R|all>`:
+  1. builds that kernel at the op's shape and the default's tiles, with tracing on, at herd 4x4 (tracing shifts the
+     cores one column right, so the 8-column production layout cannot be traced; R33: 4x4 scales at 94%, so per-core
+     behaviour is the same);
+  2. runs **one launch** on the NPU (thousands of microkernel calls per core; the trace buffer holds about one launch)
+     and checks the output against the CPU reference;
+  3. parses the trace (`python3 -m aie.utils.trace.parse`) and summarizes it with `scripts/npu_trace_summary.py`,
+     labelling every event-0 -> event-1 span with the region name;
+  4. `--region all` loops over the kernel's regions (one build + launch each) and combines them into one table.
+     Consistency check: the launch's total cycles and the automatic events (vector activity, lock requests, input
+     port) must match across the runs, since kernel and data are identical.
+- **Automatic events** recorded in every run, without markers: vector instructions (INSTR_VECTOR), lock acquire /
+  release requests, input/output port running. mlir-air fixes this set (`AIRRtToNpuPass.cpp:4881`, "todo: allow user
+  to specify?"); MEMORY_STALL / PC-range events would need an mlir-air change (not allowed). Memory tiles are not
+  traced (mlir-air bug, R32).
+- **Disassembly** of the compiled microkernel (Peano `llvm-objdump -d` on the `.o`): instructions per inner-loop step,
+  how many are MACs vs conversions vs loads/stores. Free; complements the trace, which cannot tell vector instruction
+  kinds apart.
+
+Output: per kernel and op, the share of each core's cycles per region, vector-unit activity inside each region, and
+time waiting between calls. Example of the shape (numbers invented):
+
+```
+fc1 (gemm_bfp16w, 4096x512x4096, tiles 64/64/64/256, herd 4x4), per core per launch:
+  MATMUL        62%   (vector unit busy 48% of that)
+  OUT_CONVERT   21%
+  ZERO           2%
+  gaps/waiting  15%
+```
+
+## Where things go
+
+| what | where |
+|---|---|
+| marker macros | `npu/kernels/common/ktrace.h` |
+| markers | each kernel's `.cc` (table below) |
+| driver, checks | `npu/ktrace/` (`ktrace.py`, tests) |
+| summary | `npu/scripts/npu_trace_summary.py` (extended: region labels, combining runs) |
+| outputs (server) | `~/custom-profiling-logs/ktrace/<date>_<kernel>_<op>_<region>/` (build, raw trace, parsed trace, result.json, summary) |
+| copies on the Mac | `npu-adapting/profiling-runs/` |
+
+Supersedes `test/trace_gemm_feasibility.py` (12-04 feasibility test, R32/R33; kept as the record).
+
+## Regions to mark (to do)
+
+Only kernels with a C++ microkernel can be marked. "Used by the default" = `configs/default.env`.
+
+| kernel | used by the default for | microkernel file | regions | status |
+|---|---|---|---|---|
+| **gemm_bfp16w** | fc1, fc2, wqkv, out_proj, upsample, crf (`artifacts/gemm_bfp16w_tuned`) | `kernels/gemm_bfp16w/mm_bf16_x_bfp16.cc` | `MATMUL` (`matmul_bf16_x_bfp16_packed_f32`), `OUT_CONVERT` (`f32_to_bf16_mn`), `ZERO` (`zero_vectorized_f32_mn`) | to do (no markers today) |
+| **gemm_bf16** (native, fused-cast) | conv (`artifacts/gemm_native`) | `kernels/gemm_bf16/mm_aie2p.cc` (+ `zero.cc`) | `MATMUL` (`matmul_vectorized_2x2_mmul`), `ZERO` (`zero_f32_mn`), `OUT_CONVERT` (`f32_to_bf16_mn` / `_n`) | to do (upstream's unconditional `event0/1` around the matmul become the `MATMUL` macros) |
+| **silu_mul** | silu_mul | `kernels/silu_mul/silu_and_mul.cc` | `CALL` (`silu_and_mul_bf16`, whole call) | to do (no markers today) |
+| **rope** | rope | `kernels/rope/rope_halfsplit.cc` | `CALL` (`rope_halfsplit_kernel`) | to do (upstream's unconditional `event0/1` become the `CALL` macros) |
+| gemm_f32out | not used by the default (fp32-output GEMMs) | `kernels/gemm_f32out/mm_aie2p.cc` | same as gemm_bf16 | later, if needed |
+
+Cannot be marked (mlir-air generates their code from Python, no `.cc`): **rmsnorm**, **residual** (axpy), **silu**;
+for these a trace still gives the automatic events per call. **rms_qkv_rope** is off in the default.
+
+## Steps
+
+1. `kernels/common/ktrace.h` + markers in gemm_bfp16w; check that untraced builds are byte-identical to today's ELFs
+   (gemm_bfp16w) and that the kernels still pass their harnesses.
+2. `ktrace.py` for gemm_bfp16w; first measurement: fc1 and fc2, `--region all`, plus the inner-loop disassembly.
+   This is step 0 of the microkernel plan (`experimental/README.md` on branch npu-exp-microkernels).
+3. gemm_bf16 (conv), silu_mul, rope. For gemm_bf16 and rope, removing upstream's unconditional markers changes their
+   untraced ELFs (two no-op instructions per call fewer): re-run their harnesses and a 50-read slorado check.
+4. Traced variants of the elementwise kernels at fewer columns (silu_mul 8x1 -> 4x1, likewise rope).
