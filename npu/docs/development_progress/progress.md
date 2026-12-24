@@ -217,3 +217,7 @@ iGPU copies + syncs 11.9 s. Ledger R26 / D31.
   `ktrace/check_untraced_identical.sh` (untraced objects byte-identical: PASS).
 - fc1: output conversion 54% of core cycles (scalar, 6.06 cycles/value), matmul 28% (K loop 18%), zeroing 2%,
   other 16%. Results in `ktrace/README.md`.
+- 12-24: ktrace fc2 (gemm_bfp16w): matmul 37%, conversion 24%, outside 38% (median gap 2,079 cycles between matmul
+  calls: waiting for data). conv2 (gemm_bf16 native, new adapter with `--timing`): 98% in the native multiply
+  (58 cycles per 8x8x8 block), separate cast launch 8.3% of the op; conv's im2col padding 1.2x-400x. Findings and
+  proposed microkernel steps in `ktrace/README.md`.

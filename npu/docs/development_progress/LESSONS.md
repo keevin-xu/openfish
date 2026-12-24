@@ -72,3 +72,6 @@
 - 2026-12-24: in mlir-air's bf16_x_bfp16 GEMM, `f32_to_bf16_mn` (a scalar `vb[j] = (bfloat16)v[j]` loop) takes 54%
   of each core's cycles at fc1's shape: Peano emits extract/insert + a whole-register vconv per value (~6 cycles each).
   Measure inside the microkernel (ktrace) before optimizing the multiply; the disassembly explained the trace exactly.
+- 2026-12-24: the same GEMM microkernel can be bound by different things at different shapes: fc1 (K 512) by the
+  output conversion, fc2 (K 2048, k_l1 128) by data delivery (2,000-cycle waits between calls), conv (native bf16) by
+  the multiply itself. Trace each shape before generalizing.
