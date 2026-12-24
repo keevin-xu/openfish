@@ -74,3 +74,18 @@ v4 sweep ran v3. Redone:
   moves 2 KB in and 1 KB out, the transfer cost is already amortized, and the per-row math (two copies of the xy
   halves, fma, f32 reduction, rsqrt, two multiplies: ~1.2 us per row per core) is the limit. Faster would need less
   per-row work (e.g. no half copies, if ops.fma accepted a row of the packed buffer), not bigger transfers.
+
+## 2026-12-24 — projected slorado saving (estimate, not measured; recorded, integration not started)
+From the R47 default check run (`2026-12-24_202950_default_check_r47`, 50 reads): norm1 + norm2 = 3.44 s;
+residual (axpy) host in 0.575 / kernel 0.722 / host out 0.176 s; rmsnorm host in 0.364 / kernel 1.253 / host out
+0.185 s; 1,152 launches each; the rest (~0.17 s) iGPU casts. k (axpy's output) is used only as rmsnorm's input.
+- Saved: k copied out of axpy's buffer 0.18 s + k copied into rmsnorm's 0.36 s (measured) + kernel ~0.4 s
+  (1.98 -> ~1.57 s: standalone 1,231 vs ~1,450 us per 8,192 rows, plus ~0.1 ms per launch of slorado overhead)
+  = ~0.9 s.
+- Added on the iGPU: x and y written interleaved per row ([x_row | y_row]) into one shared buffer: the same 19 GB as
+  axpy's two input copies today (0.575 s, ~34 GB/s with syncs), as two strided copies (1 KB rows, 2 KB pitch,
+  hipMemcpy2DAsync), cost unmeasured: guess +0 to +0.3 s. A small HIP kernel could interleave and also absorb the
+  existing x -> bf16 cast.
+- Net ~0.6-0.9 s (3-4% of 22.7 s). Break-even only if the interleaved copies take ~1.5 s (~2.5x today's copies).
+- Before integrating: microbench hipMemcpy2DAsync at this shape vs the two 1-D copies (worth doing if within ~2x).
+Integration = 2-D copy helper (iGPU side) + nn_npu op + TxModel norm call site (HAVE_NPU-guarded).
