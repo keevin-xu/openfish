@@ -13,6 +13,7 @@ usage (zhang-ryzen2, after `source ~/npu-env.sh`, NPU idle, under the NPU lock):
   flock -x -w 1800 $NPU_LOCK python3 ktrace/ktrace.py --op fc1 [--region all|MATMUL|MM_KLOOP|OUT_CONVERT|ZERO|NONE]
         [--trace-size 16777216] [--out ~/custom-profiling-logs/ktrace]
   python3 ktrace/ktrace.py --report <run dir>      (re-summarize from saved results)
+  python3 ktrace/ktrace.py --perfetto <run dir>    (rewrite the Perfetto timeline; also written after every run)
 Exit code 0 only if every launch's output passed.
 """
 import argparse
@@ -88,7 +89,7 @@ def run_one(op, region, d, trace_size):
     t0 = time.time()
     rc = runner.run_test(module, inputs=[a_bf, packed], expected_outputs=[ref], rtol=0.1, atol=0.05,
                          max_mismatch_percentage=0.05, min_correlation=0.999)
-    res = dict(op=op, region=region, m=M, k=K, n=N, tile_m=tm, tile_n=tn, tile_k_l1=tk1, tile_k_l2=tk2,
+    res = dict(kernel="gemm_bfp16w", op=op, region=region, m=M, k=K, n=N, tile_m=tm, tile_n=tn, tile_k_l1=tk1, tile_k_l2=tk2,
                herd=f"{HERD[0]}x{HERD[1]}", manifest=man["_path"], manifest_sha256=man.get("sha256"),
                trace_size=trace_size, output_check="pass" if rc == 0 else "FAIL", compile_and_run_s=round(time.time() - t0, 1),
                when=datetime.datetime.now().isoformat(timespec="seconds"))
@@ -313,11 +314,17 @@ def main():
     ap.add_argument("--trace-size", type=int, default=16 << 20)
     ap.add_argument("--out", default="~/custom-profiling-logs/ktrace")
     ap.add_argument("--report")
+    ap.add_argument("--perfetto", help="(re)write <run dir>/perfetto.json (ktrace_perfetto.py; any kernel)")
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--dir")
     a = ap.parse_args()
     if a.report:
         report(Path(a.report).expanduser())
+        return 0
+    if a.perfetto:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import ktrace_perfetto
+        ktrace_perfetto.write(a.perfetto)
         return 0
     if a.worker:
         r = run_one(a.op, a.region, Path(a.dir), a.trace_size)
@@ -342,6 +349,9 @@ def main():
             if f.exists():
                 subprocess.run(["gzip", "-f", str(f)] if t == "trace.json" else ["rm", "-f", str(f)])
     report(run)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ktrace_perfetto
+    ktrace_perfetto.write(run)
     print(f"\n{run}")
     return 0 if ok else 1
 
