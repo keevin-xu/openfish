@@ -126,6 +126,7 @@ alongside the iGPU, which faster kernels help.
 | add_rmsnorm | B: deepnorm residual (axpy) + rmsnorm in one DSL kernel | **works 12-24 (R49)**, kernel only: bit-identical to axpy + rmsnorm with x and y interleaved per row on one channel (the earlier wrong output was my design: 3 input flows per core > 2 channels); kernel 1.18x faster at 8,192 rows per launch (1,231 vs ~1,450 us / 8,192 rows); blocks of rows per transfer slower (1,313 us at 4) or do not fit; not in slorado yet |
 | gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
+| gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **works 12-24 (R51)**, kernel only: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); 4.59 vs 5.69 ms per 16,384 rows (1.24x); no new streams; not in slorado yet |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -262,3 +263,14 @@ Blocks of rows for B (R50): no gain. v3 (one interleaved row per transfer) at 8,
 program memory overflow; 32: L1 overflow. B's rows are 512 values (rope's 64), so the transfer cost is already
 amortized and the per-row math is the limit. Also corrected: the R49 note that ping-pong was ruled out rested on a
 test the check script did not apply; redone, ping-pong really off is still wrong, so the cause is the 3 input flows.
+
+## D retried — 2026-12-24 (R51)
+
+The first D design was wrong for the hardware: the table was a 3rd input flow into every core (A and B use both core
+input channels) and a 13th shim stream. `gemm_bfp16w_ropea` carries the table in A instead (A' = [x | table row |
+64 zeros]), with B's two extra zero-weight K chunks marked through their bfp16 exponent bytes (1 rotate, 2 plain, 3
+skip; real weights never pack to these). The marked step skips the multiply and copies the table tile for the drain.
+Streams and shim allocations are the default wqkv's. An odd K-step count overflows L1 (the ping-pong allocates a 3rd
+A / B tile), hence the skip step. Result: **bit-identical** to wqkv -> rope on real data with the rope rounding at
+floor, 4.59 ms vs 5.69 ms per 16,384 rows (1.24x). Projected in slorado ~1.0-1.2 s (rotary_emb's 1.53 s, minus wqkv
++17% and a strided x copy), unmeasured; not integrated.
