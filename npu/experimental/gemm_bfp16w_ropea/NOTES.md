@@ -33,3 +33,24 @@ host copies 0.80 s) goes away; wqkv's kernel +17% (~+0.2-0.3 s); the iGPU writes
 (1 KB rows at 1,280 B pitch; the table and pad columns are written once, launches are T-aligned) instead of a plain
 copy: unmeasured. Net ~1.0-1.2 s of 22.7 s. Integration = nn_npu (A' shared buffer with the table columns, marked B
 packing, epilogue manifest) + TxModel (skip rotary_emb when wqkv's manifest says rope).
+
+## 2026-12-24 — what promoting would take (plan only, nothing done)
+1. Kernel into `kernels/gemm_bfp16w` (as fc1 + silu_mul was): `epilogue="rope_a"` in the design, the two functions under
+   `#ifdef OPENFISH_EPILOGUE_ROPE_A`, `build_artifact.py --epilogue rope_a` (K' = K + 128, tile_k_l2 128, ROPE_ROUNDING
+   floor) -> `artifacts/gemm_bfp16w_ropea/gemm_k512_n1536.json` (keyed by the real K; manifest: epilogue rope_a,
+   k_ext 640, lut_rows 1024, rope_cols 1024, markers 1 / 2 / 3). Check the plain kernel's object and MLIR are unchanged.
+2. nn_npu: (a) weight packing for this manifest: weights extended with 128 zero K rows, then the marker bytes (once,
+   at weight upload, like today's packing); (b) A' shared input buffer [m, 640]: table and zero columns written once
+   when the buffer is created (needs the T x 64 cos / sin table: a new call from TxModel, as rope_lut_host already
+   builds), x rows copied per launch with a strided copy; (c) the launch / output path unchanged (C [m, 1536]);
+   (d) a query like npu_gemm_out_n for "wqkv has the rope epilogue". Zero-copy path only (as fc1 + silu_mul).
+3. iGPU side (nn_hip.c): a `hip_copy_2d_async` (hipMemcpy2DAsync: width 1,024 B, src pitch 1,024 B, dst pitch
+   1,280 B) next to `hip_copy_async`; same bytes as today's plain copy. rotary_emb's iGPU work (q / k permute, bf16
+   cast, copy of the result back into qkv) no longer runs. Net the iGPU does less.
+4. TxModel (HAVE_NPU-guarded, in MultiHeadAttention::forward): when wqkv reports the rope epilogue, hand nn_npu the
+   table once and set `qkv_rotated = true` after wqkv (the existing flag that skips rotary_emb).
+5. default.env: `OPENFISH_NPU_GEMM_ARTIFACTS_WQKV=$ART/gemm_bfp16w_ropea` (rope stays in OPS, unused while wqkv is
+   fused, as silu_mul).
+6. Measure first (not promote): experiment binary at default settings (identical to R47 expected) and with the
+   setting (50 reads, basecalls vs R47, rotary_emb / wqkv stage times, the strided copy's cost); promote only on the
+   human's say, then rebuild ~/p0/bin/default and re-run default_check.
