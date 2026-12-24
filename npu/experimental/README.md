@@ -57,8 +57,50 @@ Steps, in order (estimates, not measurements):
       MEMORY_STALL / PC-range events are not available without modifying mlir-air. Memory tiles are not traced
       (R32). Reuses `test/trace_gemm_feasibility.py` + `scripts/npu_trace_summary.py`.
    Output: the measured share of each overhead below, which sets the order of steps 1-4.
-1. **Vectorized output conversion** (fp32 -> bf16, 16-32 values per instruction instead of a scalar loop). Smallest
+   **Done 12-24 (R40, branch microkernel-profiler, `npu/ktrace/`)** for fc1 at the default settings: output
+   conversion **54.0%** of core cycles (24,840 cycles per 64x64 tile, 6.06 per value, vector unit idle), matmul calls
+   28.1% (K loop 17.9%, 2.06 cycles per MAC; partial-sum load/store + setup 10.2%), zeroing 1.7%, other 16.2% (input
+   port busy 17%: not data-starved). Disassembly: the K loop's duplicate A conversions are already merged; the
+   multiply-by-1.0 costs one vector slot per step. So step 1 comes first. Results: `npu/ktrace/README.md` on that branch.
+1. **Vectorized output conversion** (fp32 -> bf16, 16 values per instruction instead of a scalar loop). Smallest
    change; matters most at K = 512. Also sets up this folder's harness and the comparison against the default.
+   Experiment `experimental/gemm_bfp16w_vconv/` (copy of `kernels/gemm_bfp16w`). The only change, in
+   `f32_to_bf16_mn_impl` (`mm_bf16_x_bfp16.cc`):
+
+   ```cpp
+   // now (mlir-air example): one value at a time, ~6 cycles each (extract, whole-register vconv, insert)
+   for (unsigned i = 0; i < NTOT; i += VW) {             // VW = 16
+       aie::vector<float, VW> v = aie::load_v<VW>(src + i);
+       aie::vector<bfloat16, VW> vb;
+       for (unsigned j = 0; j < VW; j++)
+           vb[j] = (bfloat16)v[j];
+       aie::store_v(dst + i, vb);
+   }
+   // proposed: one conversion for 16 values
+   for (unsigned i = 0; i < NTOT; i += VW) {
+       aie::accum<accfloat, VW> acc;
+       acc.from_vector(aie::load_v<VW>(src + i));
+       aie::store_v(dst + i, acc.template to_vector<bfloat16>());
+   }
+   ```
+
+   - Same pattern as other mlir-air examples (`dequant_awq/dequant.cc:67`, `matrix_vector_multiplication/int4_awq/
+     mv_int4_bf16.cc`). The scalar loop already uses the same hardware conversion (`vconv.bf16.fp32`) and rounding mode
+     (conv_even), one value at a time, so the output should be **bit-identical** to the default kernel.
+   - Expected: 4,096 / 16 = 256 conversions per tile, a few hundred cycles instead of 24,840; conversion 54% -> ~1-2%
+     of core time; K = 512 GEMMs (fc1, crf, wqkv, out_proj, upsample: 7.2 s of NPU kernel time) roughly 2x faster;
+     ~3.5-4 s off the 37 s (estimate).
+   - Steps:
+     a. copy the kernel, change the function, record it in `NOTES.md` / `UPSTREAM.md`;
+     b. harness: all 5 default shapes at the default tiles, herd 8x4: output bit-identical to the default kernel, then
+        time both side by side;
+     c. ktrace: confirm the conversion share drops and get the new breakdown (the multiply should then dominate);
+        needs `microkernel-profiler` merged into this branch first;
+     d. slorado 50 reads with only `OPENFISH_NPU_GEMM_ARTIFACTS` pointed at the experiment's kernels
+        (`~/p0/exp/gemm_bfp16w_vconv/artifacts/`): basecalls identical, ~37 -> ~33 s expected;
+     e. if it wins: promote to `kernels/gemm_bfp16w`, rebuild `gemm_bfp16w_tuned`, update the default.
+   - Related: conv's native kernel (`kernels/gemm_bf16/mm_aie2p.cc`, e.g. `f32_to_bf16_bias_mn`) has the same scalar
+     per-value loop; the same fix may help conv's 5.5 s (ktrace of conv would confirm).
 2. **fc1 + silu_mul fused epilogue**: compute fc1's tile, apply silu(x) * gate in the core, write half as much. Removes
    the silu_mul op (2.7 s kernel + ~1.8 s copies). Expected ~3-4 s.
 3. **bfp16 activations in (bfp16 x bfp16)**: activations are already rounded to bfp16 inside today's kernel (same
@@ -76,4 +118,4 @@ alongside the iGPU, which faster kernels help.
 
 | name | idea | status |
 |---|---|---|
-| (none yet) | | |
+| gemm_bfp16w_vconv | vectorized fp32 -> bf16 output conversion in the bfp16w GEMM (step 1) | planned |
