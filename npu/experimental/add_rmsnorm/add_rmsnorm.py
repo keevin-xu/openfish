@@ -191,6 +191,8 @@ def build_launch_xy(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
                         @herd.body
                         def _(tx):
                             xy = air.alloc([2, N], dtype, scope=herd.private(), vector=vector)
+                            xrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
+                            yrow = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
                             row = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
                             out = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
                             weight = air.alloc([1, N], dtype, scope=herd.private(), vector=vector)
@@ -204,7 +206,11 @@ def build_launch_xy(M, N, alpha, dtype=bf16, vector=16, herd_x=8, stage="full"):
                                 if stage in ("copy_x", "copy_y", "copy_w"):
                                     out[:] = {"copy_x": xr, "copy_y": yr, "copy_w": weight[:]}[stage]
                                 else:
-                                    row[:] = ops.fma(alpha, xr, yr)
+                                    # ops.fma takes whole buffers / expressions, not a row of xy: copy the halves
+                                    # (exact), then axpy's fma (one rounding)
+                                    xrow[:] = xr
+                                    yrow[:] = yr
+                                    row[:] = ops.fma(alpha, xrow[:], yrow[:])
                                     if stage == "add":
                                         out[:] = row[:]
                                     else:
