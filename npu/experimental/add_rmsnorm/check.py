@@ -7,7 +7,7 @@ PASS = the fused output is bit-identical to axpy + rmsnorm for both norms. Also:
 launch, see MF).
 
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
-  OPENFISH_DUMP_DIR=~/p0/dump_sup16 flock -x -w 1800 $NPU_LOCK python3 experimental/add_rmsnorm/check.py
+  OPENFISH_DUMP_DIR=~/p0/dump_sup16 flock -x -w 1800 $NPU_LOCK python3 experimental/add_rmsnorm/check.py [--omit-pingpong L1]
 """
 import argparse
 import datetime
@@ -90,7 +90,10 @@ def worker(kind, d, dump):
         from add_rmsnorm import build_module
         calls = [(xb[b:b + MF].reshape(-1), np.concatenate([w[None, :], yb[b:b + MF]]).reshape(-1), np.zeros(MF * N, bfloat16))
                  for norm in NORMS for xb, yb, w in [ins[norm]] for b in range(0, xb.shape[0], MF)]
-        outs, us = run(XRTBackend(instance_name="add_rmsnorm", **kw), build_module(MF, N, ALPHA, herd_x=8), calls)
+        # FUSED_OMIT_PINGPONG (--omit-pingpong): aircc's omit_pingpong for the fused kernel ("" = compiler default)
+        op = os.environ.get("FUSED_OMIT_PINGPONG", "")
+        outs, us = run(XRTBackend(instance_name="add_rmsnorm", omit_pingpong=op, **kw), build_module(MF, N, ALPHA, herd_x=8),
+                       calls)
         res = {"us_per_launch": us, "rows_per_launch": MF, "us_total": us * M / MF}  # us_total: per 8192 rows
     i = 0
     mr = M if kind == "default" else MF
@@ -107,7 +110,9 @@ def main():
     ap.add_argument("--dump-dir", default=os.environ.get("OPENFISH_DUMP_DIR"))
     ap.add_argument("--out", default="~/p0/exp/add_rmsnorm/check")
     ap.add_argument("--worker", nargs=2)
+    ap.add_argument("--omit-pingpong", default="", help='fused kernel only: "", "L1", "L2" or "all"')
     a = ap.parse_args()
+    os.environ["FUSED_OMIT_PINGPONG"] = a.omit_pingpong
     if a.worker:
         worker(a.worker[0], Path(a.worker[1]), a.dump_dir)
         return 0
@@ -139,7 +144,7 @@ def main():
                           corr_vs_cpu_default=float(np.corrcoef(f32(base), ref)[0, 1]))
         print(norm, json.dumps(rows[norm]), flush=True)
     ok = all(r["differing_values"] == 0 for r in rows.values())
-    res = {"m": M, "n": N, "alpha": ALPHA, "us_per_launch": t, "norms": rows, "result": "PASS" if ok else "FAIL"}
+    res = {"m": M, "n": N, "alpha": ALPHA, "omit_pingpong": a.omit_pingpong, "us_per_launch": t, "norms": rows, "result": "PASS" if ok else "FAIL"}
     (out / "result.json").write_text(json.dumps(res, indent=1))
     print(json.dumps({"us_per_launch": t, "result": res["result"]}))
     print(out)
