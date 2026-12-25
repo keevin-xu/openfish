@@ -328,7 +328,7 @@ def build_module(
                         scope=seg.shared(),
                     )
                     if pack_out:
-                        drain = air.alloc([herd_m, herd_n, MB, blk_bytes], i8, scope=seg.shared())
+                        drain = air.alloc([herd_m, herd_n, MB, 1, blk_bytes], i8, scope=seg.shared())
                     else:
                         drain = air.alloc(
                             [herd_m, herd_n, tile_n // half // t, tile_m // r, r, t],
@@ -415,7 +415,7 @@ def build_module(
                                     to_bf16(acc, drain)
                                 if pack_out:
                                     # this core's [MB][blk_bytes] into the tile at its column-block slot ty
-                                    ops.store(drain[tx, ty, :, :], l2_c[tx, 0, :, ty, :])
+                                    ops.store(drain[tx, ty, :, :, :], l2_c[tx, 0, :, ty, :])
                                 else:
                                   # The inverse walk: put the M axes back outside the
                                   # N ones. The 6-D form is deliberate -- it lets the
