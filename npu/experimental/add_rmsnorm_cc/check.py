@@ -33,13 +33,13 @@ def alpha_bits(alpha):
     return int(np.array([alpha], np.float32).astype(bfloat16).view(np.uint16)[0])
 
 
-def worker_cc(d, dump, mf, rpd, compile_only):
+def worker_cc(d, dump, mf, rpd, compile_only, defs=""):
     import numpy as np
     from ml_dtypes import bfloat16
     from air.backend.xrt import XRTBackend
     d.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["make", "-s", "-C", str(HERE), "compile-kernel", f"BUILD_DIR={d}", f"DIM_N={N}"], check=True,
-                   capture_output=True, text=True)
+    subprocess.run(["make", "-s", "-C", str(HERE), "compile-kernel", f"BUILD_DIR={d}", f"DIM_N={N}",
+                    f"KERNEL_DEFS={defs}"], check=True, capture_output=True, text=True)
     subprocess.run(["make", "-s", "-C", str(HERE), "emit-ll", f"BUILD_DIR={d}", f"DIM_N={N}"], check=True,
                    capture_output=True, text=True)
     os.chdir(d)
@@ -74,29 +74,32 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump-dir", default=os.environ.get("OPENFISH_DUMP_DIR"))
     ap.add_argument("--out", default="~/p0/exp/add_rmsnorm_cc/check")
-    ap.add_argument("--settings", nargs="+", default=["8192:1", "8192:4"], help="M:R, rows per launch : rows per DMA")
+    ap.add_argument("--settings", nargs="+", default=["8192:1", "8192:4"],
+                    help="M:R[:copy], rows per launch : rows per DMA [: data movement only, out = x (diagnosis)]")
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--worker", nargs=4, metavar=("KIND", "DIR", "M", "R"))
+    ap.add_argument("--defs", default="")
     a = ap.parse_args()
     if a.worker:  # settings come from this process's own arguments, which the parent passes explicitly
         kind, d, mf, rpd = a.worker[0], Path(a.worker[1]), int(a.worker[2]), int(a.worker[3])
         if kind == "default":
             bref.worker("default", d, a.dump_dir)  # writes ms.json and norm*.npy itself
         else:
-            (d / "ms.json").write_text(json.dumps(worker_cc(d, a.dump_dir, mf, rpd, a.compile_only)))
+            (d / "ms.json").write_text(json.dumps(worker_cc(d, a.dump_dir, mf, rpd, a.compile_only, a.defs)))
         return 0
     import numpy as np
     from ml_dtypes import bfloat16
     out = Path(a.out).expanduser() / datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     out.mkdir(parents=True)
     jobs = ([] if a.compile_only else [("default", "default", M, 1)]) + \
-        [(f"cc_m{s.split(':')[0]}_r{s.split(':')[1]}", "cc", int(s.split(":")[0]), int(s.split(":")[1]))
-         for s in a.settings]
+        [(f"cc_m{s.split(':')[0]}_r{s.split(':')[1]}" + ("_copy" if s.endswith(":copy") else ""), "cc",
+          int(s.split(":")[0]), int(s.split(":")[1])) for s in a.settings]
     t = {}
     for name, kind, mf, rpd in jobs:
         d = out / name
         t0 = time.time()
-        cmd = [sys.executable, __file__, "--dump-dir", str(a.dump_dir), "--worker", kind, str(d), str(mf), str(rpd)]
+        cmd = [sys.executable, __file__, "--dump-dir", str(a.dump_dir), "--worker", kind, str(d), str(mf), str(rpd),
+               "--defs", "-DOPENFISH_COPY_ONLY" if name.endswith("_copy") else ""]
         p = subprocess.run(cmd + (["--compile-only"] if a.compile_only else []), capture_output=True, text=True)
         d.mkdir(parents=True, exist_ok=True)
         (d / "worker.log").write_text(p.stdout + p.stderr)

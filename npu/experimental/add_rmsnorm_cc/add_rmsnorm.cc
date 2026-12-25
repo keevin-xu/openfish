@@ -69,6 +69,10 @@ void add_rmsnorm_rows(bfloat16 *xy, bfloat16 *w, bfloat16 *out, int32_t nrows, i
   const uint16_t ab = (uint16_t)alpha_bits;
   const bfloat16 alpha = __builtin_bit_cast(bfloat16, ab);
   for (int r = 0; r < nrows; ++r) {
+#ifdef OPENFISH_COPY_ONLY  // diagnosis: data movement only (out = x)
+    for (int i = 0; i < DIM_N; i += 16) ::aie::store_v(out + r * DIM_N + i, ::aie::load_v<16>(xy + r * 2 * DIM_N + i));
+    continue;
+#endif
     add_rmsnorm_row<DIM_N>(xy + r * 2 * DIM_N, xy + r * 2 * DIM_N + DIM_N, w, out + r * DIM_N, alpha);
   }
 }
