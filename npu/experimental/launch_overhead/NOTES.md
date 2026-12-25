@@ -107,3 +107,46 @@ Traced run (`2026-12-25_203137_exp-inflight_trace`):
 - The tree check reports FAIL for two reasons, neither an error:
   - it expects one `launch` marker per launch, and the in-flight path has one `ph:npu_run` span per call instead;
   - `setup:alloc under stage:ff`, as in R60.
+
+## 2026-12-25 — approach 5: no BO syncs / no guard (ledger R64)
+
+openfish 3adce90's parent (slorado 3adce90). `OPENFISH_NPU_BO_SYNC=0` skips the per-launch `bo.sync` of in-flight
+inputs and outputs. The existing `OPENFISH_NPU_GUARD=0` drops the stale-output check. Binary
+`~/p0/bin/exp-nosync/slorado-rocm-npu` ab1dd5d2.
+
+In slorado, only fc1 -> fc2's packed tensor goes straight from one NPU op to the next. fc2 / out_proj outputs are
+copied by the iGPU into the norm's rows, and the norm's output goes through an iGPU cast. So both switches apply to
+every in-flight output.
+
+**Stress test** (`launch_queue_test --stress 1000 200`, `~/p0/exp/launch_overhead/stress1.log`):
+- in-flight calls with no syncs and no guard;
+- every output wiped to 0xFF before each call;
+- right after the last wait, every launch's tail is checked, then the whole output is compared with the reference;
+- each case run twice: iGPU idle, then a concurrent iGPU load (512 MB read-modify-write kernel, back to back).
+
+| case | calls (launches) | iGPU load kernels | stale tails | outputs != reference |
+|---|---|---|---|---|
+| norm, idle | 1,000 (16,000) | 0 | 0 | 0 |
+| norm, load | 1,000 (16,000) | 12,998 | 0 | 0 |
+| fc1 -> fc2, idle | 200 (1,600) | 0 | 0 | 0 (packed tensor and fc2 output) |
+| fc1 -> fc2, load | 200 (1,600) | 10,610 | 0 | 0 |
+
+**Slorado** (default config + switches, ref R63 FASTQ):
+
+| run | inference | basecalls | guard waited | NPU-call spans (nn_npu "kernel", summed) |
+|---|---|---|---|---|
+| R63 default (`2026-12-25_232615_default_check_r63`) | 16.765 s | — | 0 | ~7.20 s (R62) |
+| syncs off, guard on (`2026-12-25_233320_exp-nosync_guard`) | 17.321 s | 50/50 identical | **0 in every op** | 6.94 s |
+| syncs + guard off (`2026-12-25_233402_exp-nosync_noguard`) | 17.064 s | 50/50 identical | — | 6.78 s |
+
+Reading:
+- **Safe so far.** No stale data in the stress test under load, and the guard never had to wait with the syncs off
+  in slorado. Accuracy = R59 / R63 (identical basecalls).
+- **No measurable gain.** The NPU-call spans shrink by ~0.4 s summed, but the stage totals do not follow.
+  - Run 1's +0.56 s is the iGPU-only `sdp_attn` (5.65 -> 6.32 s), which this change does not touch. Its NPU stages
+    together came out −0.1 s.
+  - Run 2's NPU stages together came out +0.25 s: conv +0.25 (host in 1.05 vs ~0.8 s: iGPU waits), norm2 +0.11.
+  - Both are within single-run stage noise (±0.2–0.3 s).
+  - In ff (run 2), the time outside nn_npu grew ~0.2 s while fc1 + fc2 spans fell ~0.16 s. The time appears to move
+    into waits rather than disappear. A trace would show where.
+- **Not promoted.**

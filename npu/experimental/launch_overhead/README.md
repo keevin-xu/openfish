@@ -163,3 +163,13 @@ come back every layer.
   - Host gaps that wait for queued iGPU casts / copies (conv, out_proj, wqkv, norm). That is Z.
   - 5: dropping the per-call guard and syncs on NPU -> NPU hand-offs, under a stress run with iGPU load.
   - 1 and 2b are now small: the launches inside a call already run back to back.
+
+## Approach 5 (2026-12-25, R64; NOTES.md)
+
+- `OPENFISH_NPU_BO_SYNC=0` (+ `OPENFISH_NPU_GUARD=0`): safe in everything tried.
+  - Stress test: 34,000 launches with wiped outputs, with and without iGPU load: 0 stale, 0 wrong.
+  - Slorado with syncs off: the guard never had to wait.
+  - Basecalls identical.
+- But no measurable slorado gain: 17.32 / 17.06 s vs 16.77 s, with stage noise and an iGPU-side `sdp_attn` swing
+  dominating. NPU-call spans fall ~0.4 s summed, but the time shows up as waits elsewhere.
+- **Not promoted.** Open: a traced run, or a back-to-back A/B against the default, to see where the time goes.
