@@ -1,6 +1,7 @@
 # launch_overhead — taking the CPU out from between NPU launches (plan, 2026-12-25)
 
-Not started. This folder holds the plan for approaches 1–5 below. Their probes and NOTES.md will go here too.
+Plan below (12-25). Step 1 of "Suggested order" is done: `launch_queue_test.cpp`, results in NOTES.md (R61). It
+changes the order: see "After step 1" at the end.
 Server output goes to `~/p0/exp/launch_overhead/`.
 
 ## Why (R60 trace, `2026-12-25_082707_exp-chain-l1_trace`)
@@ -131,3 +132,22 @@ come back every layer.
    its stress test.
 4. **2b** if idle time between ops is still large after 3.
 5. **4** only if syncs still show in the trace.
+
+## After step 1 (2026-12-25, R61; NOTES.md)
+
+- **3 (simple form) wins.** Cached runs, with all launches of a call in flight, are bit-identical and run at kernel
+  time:
+  - fc1 -> fc2: 112.4 -> 89.8 ms per call;
+  - norm: 16.6 -> 13.1 ms per call.
+- **2a adds nothing over that within an op**, and a cross-ELF runlist is refused (same kernel name in both GEMM ELFs).
+- **1 is worth ≤ 0.1 s per run on top**, so it drops to optional.
+- **Next:** in nn_npu (behind an env flag), `linear_dev_impl` and `run_rows_dev` get:
+  - one cached run per (op, launch buffer set);
+  - all of a call's launches started, then waited;
+  - one input sync and one output sync per call;
+  - a per-call guard (every launch tail armed, all checked once after the last wait);
+  - staging per launch for inputs that are not pool tensors.
+
+  Then the 50-read check with a trace. Estimate: ≈0.8 s in ff + ≈0.25 s in the norms, plus wqkv / out_proj.
+- 5 then reduces to dropping the per-call guard and syncs on NPU -> NPU hand-offs, once a stress run with iGPU load
+  shows no stale tails.
