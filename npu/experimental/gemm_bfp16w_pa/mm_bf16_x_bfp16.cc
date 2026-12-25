@@ -300,7 +300,8 @@ void f32_silu_mul_to_bfp16_mn(float *src, uint8_t *dst) {
   for (unsigned mb = 0; mb < MB; ++mb) {
     for (unsigned nb = 0; nb < NBH; ++nb) {
       aie::vector<bfloat16, 64> v = aie::load_v<64>(yb + (nb * MB + mb) * 64);
-      aie::accum<accfloat, 64> a = v;
+      aie::accum<accfloat, 64> a;
+      a = v;  // as fc2's `accA0 = A0`
       out.push(a.template to_vector<bfp16ebs8>());
     }
   }
