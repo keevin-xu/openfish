@@ -93,10 +93,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="~/p0/exp/gemm_bfp16w_ares/check")
     ap.add_argument("--cases", nargs="+", default=["plain_4096", "silu_4096", "plain_1536"], choices=list(CASES))
-    ap.add_argument("--n-per-seg", type=int, default=8,
-                    help="cap on column blocks per segment (largest divisor of the case's block count <= cap). Above 8 "
-                         "the installed compiler keeps the column loop rolled and sizes the A-slab lock for one trip "
-                         "(16 blocks: lock 8 instead of 128 -> ERT timeout)")
+    ap.add_argument("--n-per-seg", type=int, default=6,
+                    help="cap on column blocks per segment (largest divisor of the case's block count <= cap). At 8+ trips "
+                         "hang (ERT timeout): 16 trips also get an A-slab lock sized for one trip (8 instead of 128); 8 trips get "
+                         "the right lock (64) and still hang. 2-6 trips run bit-identical")
     ap.add_argument("--compile-only", action="store_true", help="build the ares kernels only, no NPU")
     ap.add_argument("--worker", nargs=3, metavar=("KIND", "CASE", "DIR"))
     a = ap.parse_args()
