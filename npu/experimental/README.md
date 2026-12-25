@@ -128,7 +128,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
 | gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **promoted 12-24 (R52)**: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); kernel 1.24x vs wqkv + rope; slorado 22.7 -> 21.6 s, basecalls identical |
 | gemm_bfp16w_ares | G: A rows resident in L2 across column blocks (up to 6 per segment) | **promoted 12-25 (R54)**: bit-identical, fc1 1.18x / wqkv 1.24x / crf 1.33x / upsample 1.19x; slorado 21.57 -> 20.68 s |
-| add_rmsnorm_cc | H + B: fused residual + rmsnorm, hand-written microkernel, integrated (op `addrmsnorm`) | **works 12-25 (R55)**: bit-identical, kernel 2.0x vs axpy + rmsnorm; slorado 20.68 -> 18.67 s, basecalls identical; not promoted |
+| add_rmsnorm_cc | H + B: fused residual + rmsnorm, hand-written microkernel, integrated (op `addrmsnorm`) | **promoted 12-25 (R56)**: bit-identical, kernel 2.0x vs axpy + rmsnorm; slorado 20.68 -> 18.67 s (R55), basecalls identical |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -352,3 +352,20 @@ off unless `addrmsnorm` is in OPENFISH_NPU_OPS. slorado with it (`2026-12-25_044
 first run: `add_rmsnorm_cc/NOTES.md`.
 Promotion would be: the kernel into `kernels/` + `build_artifacts.sh`, `addrmsnorm` in default.env's OPS, and the
 default binaries rebuilt (they predate the TxModel hook).
+
+## Promoted to the default — 2026-12-25 (H + B, fused residual + rmsnorm; R56)
+
+| what | where | before -> after |
+|---|---|---|
+| kernel | `kernels/add_rmsnorm/` (add_rmsnorm.cc, add_rmsnorm_cc.py, Makefile copied unchanged from experimental/add_rmsnorm_cc; build_artifact.py import path only; build_artifacts.sh) | object identical to the experiment's (server) |
+| artifact | `artifacts/addrmsnorm_n512.{elf,json}` (8e4cbcbf; m 8192, 8 rows per DMA, alpha bits 0x401d) | new |
+| nn_npu / TxModel | op `addrmsnorm` (`addrmsnorm_npu_dev_bf16`), TxModel `run_norm` hook (HAVE_NPU) — committed with R55 (slorado d8af539) | off unless in OPS |
+| default settings | `configs/default.env` | `addrmsnorm` added to OPENFISH_NPU_OPS (rmsnorm / residual stay listed, no longer run) |
+| binaries | `~/p0/bin/default/` rebuilt at slorado 85130a1 | rocm-npu 801f58b8 -> f93f5141 (= the R55 experiment binary), trace d766bb64, cpu 071b7016; old in `~/p0/bin/default-2026-12-25-r54/` |
+
+Check run with nothing set (`~/custom-profiling-logs/2026-12-25_044655_default_check_r56/`): basecalls **50/50
+identical** to R54; inference **20.00 s**, wall 22.24 s; norm1 1.07, norm2 1.00 s; every NPU kernel as in R55 (fc1
+2.69, addrmsnorm 0.92, wqkv 0.97 s). The 1.3 s over R55's re-run (18.67 s, same binary) is iGPU copies only (wqkv host in
+0.84 vs ~0.40 s, conv host in 0.98 vs 0.78 s): the iGPU started cold (9 W at the start vs 28 W in R55's back-to-back
+re-run), and a root `nessus-agent` scan was running (~33% CPU). Compare stage kernels, not only the total.
+Rollback: remove `addrmsnorm` from OPENFISH_NPU_OPS (the R54 path runs again with the same binary).
