@@ -49,6 +49,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <regex>
@@ -151,6 +152,7 @@ struct npu_stats_t {
     double guard_wait = 0;
     uint64_t zc_launches = 0;  // launches that took the zero-copy path
     uint64_t chain_in = 0, chain_out = 0;  // launches that read / wrote a pool tensor in place (L: no copy)
+    uint64_t inflight = 0, inflight_new = 0;  // launches run in flight; cached runs created (OPENFISH_NPU_INFLIGHT)
 };
 
 // Stale-output guard (development_progress/debug_log.md 2026-10-24): after run.wait() + bo.sync(FROM_DEVICE), the
@@ -253,6 +255,21 @@ struct shared_buf_t {
     xrt::bo bo;            // the same pages as an NPU buffer object
 };
 
+// In-flight launches (experimental/launch_overhead, OPENFISH_NPU_INFLIGHT=1): every launch of a call has its own run
+// object with its arguments already set, all are started, then all are waited (launch_queue_test, R61). Runs are cached
+// per (input range, output range) in pool memory; inputs / outputs that are not pool tensors go through a call-sized
+// staging tensor from the pool (one slot per launch).
+struct inflight_run_t {
+    shared_buf_t a, c;              // the launch's input / output ranges (XRT sub-buffers of pool entries)
+    xrt::run run;
+    const void *w_key = nullptr;    // GEMMs: the weight currently bound as arg 1
+};
+struct inflight_t {
+    std::map<std::pair<const void *, const void *>, std::unique_ptr<inflight_run_t>> runs;
+    void *st_a = nullptr, *st_c = nullptr;  // staging (pool memory)
+    uint64_t st_a_bytes = 0, st_c_bytes = 0;
+};
+
 // One compiled 3-tensor elementwise kernel (in0, in1, out), resident for the process lifetime.
 struct elementwise_kernel_t {
     std::string name;
@@ -326,6 +343,7 @@ struct gemm_kernel_t {
     xrt::run run;
     std::unordered_map<const float *, xrt::bo> weights;
     npu_stats_t stats;
+    inflight_t inf;
 
     gemm_kernel_t(const std::string &op, const std::string &dir, const std::string &json)
         : name(op),
@@ -389,11 +407,12 @@ void print_stats() {
         fprintf(stderr,
                 "[nn_npu] %s: %lu calls, %lu launches, %lu elements; host in %.3f s, kernel %.3f s (%.1f ms/launch), host out %.3f s; "
                 "stale-output guard: %lu launches waited (%lu re-syncs, %.4f s, %lu timeouts); zero-copy launches %lu; "
-                "chained in / out %lu / %lu\n",
+                "chained in / out %lu / %lu; in flight %lu (%lu runs created)\n",
                 it.first.c_str(), (unsigned long)s.calls, (unsigned long)s.launches, (unsigned long)s.elements, s.t_in,
                 s.t_kernel, 1e3 * s.t_kernel / std::max<uint64_t>(s.launches, 1), s.t_out, (unsigned long)s.guard_retried,
                 (unsigned long)s.guard_polls, s.guard_wait, (unsigned long)s.guard_timeouts, (unsigned long)s.zc_launches,
-                (unsigned long)s.chain_in, (unsigned long)s.chain_out);
+                (unsigned long)s.chain_in, (unsigned long)s.chain_out, (unsigned long)s.inflight,
+                (unsigned long)s.inflight_new);
     }
 }
 
@@ -829,6 +848,7 @@ struct kernel3_t {
     shared_buf_t zc_a, zc_c;  // zero-copy path
     xrt::run run;
     const void *b_key = nullptr;  // host pointer whose contents are currently in bo_b
+    inflight_t inf;
 
     kernel3_t(const std::string &nm, const std::string &dir, const std::string &json)
         : name(nm),
@@ -1473,7 +1493,7 @@ void pool_free(void *p) {
 
 // [p, p + bytes) as a sub-buffer of the live pool entry holding it; false if it is not pool memory, runs past the
 // entry, or is not page-aligned (then the caller copies as before).
-bool pool_view(const void *p, uint64_t bytes, shared_buf_t &view) {
+bool pool_view(const void *p, uint64_t bytes, shared_buf_t *view) {
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     const uint8_t *q = static_cast<const uint8_t *>(p);
     for (auto &e : g_pool) {
@@ -1481,13 +1501,16 @@ bool pool_view(const void *p, uint64_t bytes, shared_buf_t &view) {
         if (!e->in_use || q < base || q + bytes > base + e->buf.bytes) continue;
         const uint64_t off = q - base;
         if (off % 4096) return false;
-        view.dptr = const_cast<uint8_t *>(q);
-        view.bytes = bytes;
-        view.bo = xrt::bo(e->buf.bo, bytes, off);
+        if (view) {
+            view->dptr = const_cast<uint8_t *>(q);
+            view->bytes = bytes;
+            view->bo = xrt::bo(e->buf.bo, bytes, off);
+        }
         return true;
     }
     return false;
 }
+bool pool_view(const void *p, uint64_t bytes, shared_buf_t &view) { return pool_view(p, bytes, &view); }
 
 // Stale-output guard for shared outputs: the iGPU writes the marker (async, before the launch's hip_sync) and, after
 // the launch, reads every output's tail back in one sync.
@@ -1498,7 +1521,7 @@ void guard_arm_dev(shared_buf_t &s, uint64_t bytes) {
     hip_memset_async(bytes_at(s, bytes - g), 0xFF, g);
 }
 
-void guard_wait_dev(std::initializer_list<shared_buf_t *> bufs, uint64_t bytes, uint64_t elem_bytes, npu_stats_t &stats) {
+void guard_wait_dev(const std::vector<shared_buf_t *> &bufs, uint64_t bytes, uint64_t elem_bytes, npu_stats_t &stats) {
     if (!guard_on()) return;
     TRACE_SCOPE("ph:guard");
     const uint64_t g = std::min(bytes, kGuardBytes), off = bytes - g;
@@ -1527,12 +1550,86 @@ void guard_wait_dev(std::initializer_list<shared_buf_t *> bufs, uint64_t bytes, 
     }
 }
 
+bool inflight_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_INFLIGHT");
+        const bool v = e && std::string(e) == "1";
+        if (v) fprintf(stderr, "[nn_npu] in-flight launches: on (OPENFISH_NPU_INFLIGHT=1)\n");
+        return v;
+    }();
+    return on;
+}
+
+// Staging of at least `bytes` from the pool; true if it was (re)allocated (new memory).
+bool inflight_staging(void *&p, uint64_t &have, uint64_t bytes) {
+    if (p && have >= bytes) return false;
+    if (p) pool_free(p);
+    p = pool_alloc(bytes);
+    have = bytes;
+    return true;
+}
+
+// The cached run for input range [a, a + a_bytes) and output range [c, c + c_bytes) (both pool memory); created
+// (arguments unset) on first use.
+inflight_run_t &inflight_get(inflight_t &inf, xrt::ext::kernel &kernel, const void *a, uint64_t a_bytes, const void *c,
+                             uint64_t c_bytes, npu_stats_t &stats, bool &created) {
+    const auto key = std::make_pair(a, c);
+    auto it = inf.runs.find(key);
+    created = it == inf.runs.end();
+    if (!created) return *it->second;
+    auto r = std::make_unique<inflight_run_t>();
+    if (!pool_view(a, a_bytes, r->a) || !pool_view(c, c_bytes, r->c)) {
+        throw std::runtime_error("in-flight: launch range not in pool memory");
+    }
+    r->run = xrt::run(kernel);
+    stats.inflight_new += 1;
+    return *inf.runs.emplace(key, std::move(r)).first->second;
+}
+
+// Start every launch (its input synced right before its start), wait them in order (each output synced after its
+// wait), then one stale-output guard check over every launch's output tail (armed by the caller before its hip_sync).
+// The trace's "ph:npu_run" covers the whole span, syncs included (they overlap the NPU running earlier launches).
+void inflight_execute(const std::vector<inflight_run_t *> &rs, uint64_t c_bytes, uint64_t elem_bytes, const std::string &what,
+                      npu_stats_t &stats) {
+    {
+        TRACE_SCOPE("ph:npu_run");
+        for (inflight_run_t *r : rs) {
+            r->a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            r->run.start();
+        }
+        for (inflight_run_t *r : rs) {
+            if (r->run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
+                throw std::runtime_error(what + " launch timed out after 60 s");
+            }
+            r->c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        }
+    }
+    std::vector<shared_buf_t *> outs;
+    for (inflight_run_t *r : rs) outs.push_back(&r->c);
+    guard_wait_dev(outs, c_bytes, elem_bytes, stats);
+    stats.inflight += rs.size();
+}
+
 }  // namespace
 
 // Per launch, every zero-copy op below: queue the iGPU copies of this launch's input rows into the shared input
 // buffers (and the guard markers), hip_sync (which also completes the previous launch's output copies), sync the
 // input BOs, run, sync the output BOs, guard, queue the output copies. "host in/out" in the stats are now these iGPU
 // copies and syncs.
+
+// rope_a: the [table row | zeros] columns (KA - K) of m A' rows.
+static std::vector<uint16_t> rope_a_ext(const char *op, const gemm_kernel_t &g, uint64_t m, uint64_t K, uint64_t KA) {
+    auto it = g_rope_tables.find(op);
+    if (it == g_rope_tables.end()) throw std::runtime_error("rope_a: no rope table set (npu_gemm_set_rope_table)");
+    const auto &t = it->second;
+    const uint64_t trows = t[0], tcols = t[1], E = KA - K;
+    if (trows != g.lut_rows || tcols != g.tile_n || E != 2 * tcols) {
+        throw std::runtime_error("rope_a: table shape does not match the kernel (lut_rows x tile_n)");
+    }
+    std::vector<uint16_t> ext(m * E, 0);  // [table row | zeros] per row
+    for (uint64_t r = 0; r < m; ++r) std::memcpy(&ext[r * E], &t[2 + (r % trows) * tcols], tcols * sizeof(uint16_t));
+    return ext;
+}
 
 // out[rows, N] = x[rows, K] @ weight[N, K].T with x (bf16) and out (Out) in iGPU memory.
 template <typename Out>
@@ -1570,21 +1667,100 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         const uint8_t *dxb = reinterpret_cast<const uint8_t *>(dx);
         uint8_t *doutb = reinterpret_cast<uint8_t *>(dout);
         const uint64_t m = g.m, ON = g.out_n, eb = g.pack_out ? 1 : sizeof(Out), a_bytes = m * a_row, c_bytes = m * c_row;
+        if (inflight_on()) {  // every launch on its own cached run, all in flight (experimental/launch_overhead)
+            if (ropea && (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows)) {
+                throw std::runtime_error("rope_a: rows (" + std::to_string(rows) + ") and m must be multiples of lut_rows");
+            }
+            inflight_t &inf = g.inf;
+            if (inf.runs.size() > 512) inf.runs.clear();
+            const int c_arg = f32 || g.method == "bfp16w" ? 2 : 3;
+            const uint64_t launches = (rows + m - 1) / m;
+            const xrt::bo &wbo = g.weights.at(weight);
+            auto t1 = clock_type::now();
+            TRACE_PUSH("ph:in");
+            std::vector<char> a_in(launches), c_in(launches);  // range already in a pool tensor (bound in place)
+            bool need_a = false, need_c = false;
+            for (uint64_t l = 0; l < launches; ++l) {
+                a_in[l] = !ropea && pool_view(dxb + l * m * a_row, a_bytes, nullptr);
+                c_in[l] = pool_view(doutb + l * m * c_row, c_bytes, nullptr);
+                need_a |= !a_in[l];
+                need_c |= !c_in[l];
+            }
+            if (need_a && inflight_staging(inf.st_a, inf.st_a_bytes, launches * a_bytes) && ropea) {
+                const uint64_t E = KA - K;  // new staging: the table columns into every slot, once
+                const std::vector<uint16_t> ext = rope_a_ext(op, g, m, K, KA);
+                for (uint64_t sl = 0; sl < inf.st_a_bytes / a_bytes; ++sl) {
+                    hip_copy_2d_async(static_cast<uint8_t *>(inf.st_a) + sl * a_bytes + K * sizeof(uint16_t), KA * sizeof(uint16_t),
+                                      ext.data(), E * sizeof(uint16_t), E * sizeof(uint16_t), m);
+                }
+                hip_sync();
+            }
+            if (need_c) inflight_staging(inf.st_c, inf.st_c_bytes, launches * c_bytes);
+            uint8_t *sa = static_cast<uint8_t *>(inf.st_a), *sc = static_cast<uint8_t *>(inf.st_c);
+            std::vector<inflight_run_t *> rs(launches);
+            for (uint64_t l = 0; l < launches; ++l) {
+                const uint64_t begin = l * m, count = std::min(m, rows - begin);
+                uint8_t *slot = a_in[l] ? nullptr : sa + l * a_bytes;
+                const uint8_t *ap = a_in[l] ? dxb + begin * a_row : slot;
+                uint8_t *cp = c_in[l] ? doutb + begin * c_row : sc + l * c_bytes;
+                bool created = false;
+                inflight_run_t &r = inflight_get(inf, g.kernel, ap, a_bytes, cp, c_bytes, stats, created);
+                if (created) {
+                    if (g.method == "fused-cast") {  // the output this call does not read stays host-mapped
+                        r.run.set_arg(2, g.bo_c32);
+                        r.run.set_arg(3, g.bo_c16);
+                    }
+                    r.run.set_arg(0, r.a.bo);
+                    r.run.set_arg(c_arg, r.c.bo);
+                }
+                if (r.w_key != weight) {
+                    r.run.set_arg(1, wbo);
+                    r.w_key = weight;
+                }
+                if (slot && ropea) {
+                    hip_copy_2d_async(slot, KA * sizeof(uint16_t), dx + begin * K, K * sizeof(uint16_t), K * sizeof(uint16_t), count);
+                    if (count < m) {
+                        hip_memset_2d_async(slot + count * KA * sizeof(uint16_t), KA * sizeof(uint16_t), 0, K * sizeof(uint16_t),
+                                            m - count);
+                    }
+                } else if (slot) {
+                    hip_copy_async(slot, dxb + begin * a_row, count * a_row);
+                    if (count < m) hip_memset_async(slot + count * a_row, 0, (m - count) * a_row);
+                }
+                guard_arm_dev(r.c, c_bytes);
+                stats.chain_in += a_in[l];
+                stats.chain_out += c_in[l];
+                rs[l] = &r;
+            }
+            TRACE_POP();
+            hip_sync();
+            auto t2 = clock_type::now();
+            inflight_execute(rs, c_bytes, eb, op, stats);
+            auto t3 = clock_type::now();
+            TRACE_PUSH("ph:out");
+            for (uint64_t l = 0; l < launches; ++l) {
+                const uint64_t begin = l * m, count = std::min(m, rows - begin);
+                if (!c_in[l]) hip_copy_async(doutb + begin * c_row, sc + l * c_bytes, count * c_row);
+            }
+            TRACE_POP();
+            hip_sync();
+            stats.t_in += std::chrono::duration<double>(t2 - t1).count();
+            stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
+            stats.t_out += seconds_since(t3);
+            stats.calls += 1;
+            stats.launches += launches;
+            stats.zc_launches += launches;
+            stats.elements += rows * ON;
+            return;
+        }
         shared_ensure(g.zc_a, g.device, a_bytes);
         if (ropea) {
             if (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows) {
                 throw std::runtime_error("rope_a: rows (" + std::to_string(rows) + ") and m must be multiples of lut_rows");
             }
             if (!g.zc_a_table) {
-                auto it = g_rope_tables.find(op);
-                if (it == g_rope_tables.end()) throw std::runtime_error("rope_a: no rope table set (npu_gemm_set_rope_table)");
-                const auto &t = it->second;
-                const uint64_t trows = t[0], tcols = t[1], E = KA - K;
-                if (trows != g.lut_rows || tcols != g.tile_n || E != 2 * tcols) {
-                    throw std::runtime_error("rope_a: table shape does not match the kernel (lut_rows x tile_n)");
-                }
-                std::vector<uint16_t> ext(m * E, 0);  // [table row | zeros] per row
-                for (uint64_t r = 0; r < m; ++r) std::memcpy(&ext[r * E], &t[2 + (r % trows) * tcols], tcols * sizeof(uint16_t));
+                const uint64_t E = KA - K;
+                const std::vector<uint16_t> ext = rope_a_ext(op, g, m, K, KA);
                 hip_copy_2d_async(bytes_at(g.zc_a, K * sizeof(uint16_t)), KA * sizeof(uint16_t), ext.data(), E * sizeof(uint16_t),
                                   E * sizeof(uint16_t), m);
                 hip_sync();
@@ -1853,6 +2029,72 @@ static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, u
     const uint64_t n = k.n, bytes = k.m * n * sizeof(uint16_t);
     const uint64_t an = dx2 || xy ? 2 * n : n, a_bytes = k.m * an * sizeof(uint16_t);  // A row width
     if (k.a != k.m * an) throw std::runtime_error(k.name + ": manifest a != m * " + std::to_string(an));
+    if (inflight_on()) {  // every launch on its own cached run, all in flight (experimental/launch_overhead)
+        inflight_t &inf = k.inf;
+        if (inf.runs.size() > 512) inf.runs.clear();
+        const uint64_t launches = (rows + k.m - 1) / k.m;
+        auto t1 = clock_type::now();
+        TRACE_PUSH("ph:in");
+        std::vector<char> a_in(launches), c_in(launches);
+        bool need_a = false, need_c = false;
+        for (uint64_t l = 0; l < launches; ++l) {
+            a_in[l] = !dx2 && pool_view(dx + l * k.m * an, a_bytes, nullptr);
+            c_in[l] = pool_view(dy + l * k.m * n, bytes, nullptr);
+            need_a |= !a_in[l];
+            need_c |= !c_in[l];
+        }
+        if (need_a) inflight_staging(inf.st_a, inf.st_a_bytes, launches * a_bytes);
+        if (need_c) inflight_staging(inf.st_c, inf.st_c_bytes, launches * bytes);
+        uint8_t *sa = static_cast<uint8_t *>(inf.st_a), *sc = static_cast<uint8_t *>(inf.st_c);
+        std::vector<inflight_run_t *> rs(launches);
+        for (uint64_t l = 0; l < launches; ++l) {
+            const uint64_t begin = l * k.m, count = std::min(k.m, rows - begin);
+            uint8_t *slot = a_in[l] ? nullptr : sa + l * a_bytes;
+            const void *ap = a_in[l] ? static_cast<const void *>(dx + begin * an) : slot;
+            void *cp = c_in[l] ? static_cast<void *>(dy + begin * n) : sc + l * bytes;
+            bool created = false;
+            inflight_run_t &r = inflight_get(inf, k.kernel, ap, a_bytes, cp, bytes, stats, created);
+            if (created) {
+                r.run.set_arg(0, r.a.bo);
+                r.run.set_arg(1, k.bo_b);
+                r.run.set_arg(2, r.c.bo);
+            }
+            if (slot && dx2) {
+                const uint64_t rb = n * sizeof(uint16_t);
+                hip_copy_2d_async(slot, 2 * rb, dx + begin * n, rb, rb, count);
+                hip_copy_2d_async(slot + rb, 2 * rb, dx2 + begin * n, rb, rb, count);
+            } else if (slot) {
+                hip_copy_async(slot, dx + begin * an, count * an * sizeof(uint16_t));
+            }
+            if (slot && count < k.m) {
+                hip_memset_async(slot + count * an * sizeof(uint16_t), 0, (k.m - count) * an * sizeof(uint16_t));
+            }
+            guard_arm_dev(r.c, bytes);
+            stats.chain_in += a_in[l];
+            stats.chain_out += c_in[l];
+            rs[l] = &r;
+        }
+        TRACE_POP();
+        hip_sync();
+        auto t2 = clock_type::now();
+        inflight_execute(rs, bytes, 2, k.name, stats);
+        auto t3 = clock_type::now();
+        TRACE_PUSH("ph:out");
+        for (uint64_t l = 0; l < launches; ++l) {
+            const uint64_t begin = l * k.m, count = std::min(k.m, rows - begin);
+            if (!c_in[l]) hip_copy_async(dy + begin * n, sc + l * bytes, count * n * sizeof(uint16_t));
+        }
+        TRACE_POP();
+        hip_sync();
+        stats.t_in += std::chrono::duration<double>(t2 - t1).count();
+        stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
+        stats.t_out += seconds_since(t3);
+        stats.calls += 1;
+        stats.launches += launches;
+        stats.zc_launches += launches;
+        stats.elements += rows * n;
+        return;
+    }
     shared_ensure(k.zc_a, k.device, a_bytes);
     shared_ensure(k.zc_c, k.device, bytes);
     const uint64_t launches = (rows + k.m - 1) / k.m;
