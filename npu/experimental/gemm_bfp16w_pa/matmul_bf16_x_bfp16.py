@@ -267,7 +267,8 @@ def build_module(
 
     tile_a_bytes = bfp_tile_bytes(tile_m, tile_k_l1)
     MB, NBH = tile_m // r, tile_n // half // t  # pack_out: 8x8 blocks per core tile (rows, output columns)
-    blk_bytes = NBH * BFP16_BYTES_PER_BLOCK * 8  # one core's column blocks of one 8-row block
+    MP = MB // 2  # pack_out: blocks in row pairs [m_b / 2][n_b][m_b % 2] (the packed fc2 kernel's A order)
+    blk_bytes = 2 * NBH * BFP16_BYTES_PER_BLOCK * 8  # one core's column blocks of one row-block pair
     if a_bfp16:
         assert not a_resident and not rope, "a_bfp16: the plain (non-resident) design only"
         A = air.tensor([m // tile_m, K_div, tile_a_bytes], i8)
@@ -278,7 +279,7 @@ def build_module(
     # mm_bf16_x_bfp16.cc as aie::block_vector<bfp16ebs8>.
     B = air.tensor([N_div, K_div, tile_bytes], i8)
     if pack_out:
-        C = air.tensor([m // tile_m, (n // half) // (l2_n // half), MB, herd_n, blk_bytes], i8)
+        C = air.tensor([m // tile_m, (n // half) // (l2_n // half), MP, herd_n, blk_bytes], i8)
     else:
         C = air.tensor([m, n // half], bf16)
 
@@ -314,7 +315,7 @@ def build_module(
                         [herd_n, k_per_l2, tile_bytes], i8, scope=seg.private()
                     )
                     if pack_out:
-                        l2_c = air.alloc([herd_m, 1, MB, herd_n, blk_bytes], i8, scope=seg.private())
+                        l2_c = air.alloc([herd_m, 1, MP, herd_n, blk_bytes], i8, scope=seg.private())
                     else:
                         l2_c = air.alloc(
                             [herd_m, herd_n, tile_m, tile_n // half], bf16, scope=seg.private()
@@ -328,7 +329,7 @@ def build_module(
                         scope=seg.shared(),
                     )
                     if pack_out:
-                        drain = air.alloc([herd_m, herd_n, MB, 1, blk_bytes], i8, scope=seg.shared())
+                        drain = air.alloc([herd_m, herd_n, MP, 1, blk_bytes], i8, scope=seg.shared())
                     else:
                         drain = air.alloc(
                             [herd_m, herd_n, tile_n // half // t, tile_m // r, r, t],
@@ -565,3 +566,11 @@ if __name__ == "__main__":
             min_correlation=0.999,
         )
     )
+
+
+def pairs_b(packed, tile_n, tile_k_l1):
+    """openfish experiment gemm_bfp16w_pa: B tiles [n_b][k_b] (72-byte blocks) -> [n_b / 2][k_b][n_b % 2], the order
+    the packed-A kernel reads B in (one stream)."""
+    nb, kb = tile_n // 8, tile_k_l1 // 8
+    p = packed.reshape(packed.shape[0], packed.shape[1], nb // 2, 2, kb, BFP16_BYTES_PER_BLOCK * 8)
+    return np.ascontiguousarray(p.transpose(0, 1, 2, 4, 3, 5)).reshape(packed.shape)

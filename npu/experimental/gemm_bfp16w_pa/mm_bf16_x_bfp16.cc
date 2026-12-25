@@ -126,6 +126,9 @@ static void f32_to_bf16_mn_impl(const float *__restrict src,
 // openfish experiment gemm_bfp16w_pa (I): A arrives packed (bfp16ebs8 blocks [m_b][k_b], 72 bytes each, written by
 // fc1's f32_silu_mul_to_bfp16_mn with this kernel's own conversion), so the K loop pops A blocks instead of converting
 // bf16 ones. The mmuls and their order are matmul_vectorized_2x2_bfp16_bf16_f32's.
+// Both operands in pair order so the K loop runs on two block streams (AIE2P has two stream-state registers; four
+// streams spill them every step): A [z / 2][k_b][z % 2], B [j / 2][k_b][j % 2] (the host packs B this way for this
+// kernel: manifest b_layout "pairs").
 template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
 static void matmul_vectorized_2x2_bfp16_bfp16_f32(const bfp16ebs8 *__restrict pA, const bfp16ebs8 *__restrict pB,
                                                   float *__restrict pC) {
@@ -135,24 +138,20 @@ static void matmul_vectorized_2x2_bfp16_bfp16_f32(const bfp16ebs8 *__restrict pA
     float *__restrict pC1 = pC + (j * rowA) * sizeC;
     float *__restrict pC2 = pC + ((j + 1) * rowA) * sizeC;
     for (unsigned z = 0; z < rowA; z += 2) {
-      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pA1s(pA);
-      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pA2s(pA);
-      pA1s.seek(z * colA);
-      pA2s.seek((z + 1) * colA);
-      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pB1bfp16(pB);
-      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pB2bfp16(pB);
-      pB1bfp16.seek(j * colA);
-      pB2bfp16.seek((j + 1) * colA);
+      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pAs(pA);
+      pAs.seek(z * colA);  // pair z / 2 starts at block (z / 2) * colA * 2
+      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBs(pB);
+      pBs.seek(j * colA);
       aie::accum<accfloat, sizeC> accC00(aie::load_v<sizeC>(pC1));
       aie::accum<accfloat, sizeC> accC10(aie::load_v<sizeC>(pC1 + sizeC));
       aie::accum<accfloat, sizeC> accC01(aie::load_v<sizeC>(pC2));
       aie::accum<accfloat, sizeC> accC11(aie::load_v<sizeC>(pC2 + sizeC));
       KTRACE_BEGIN(MM_KLOOP);
       for (unsigned i = 0; i < colA; ++i) {
-        aie::block_vector<bfp16ebs8, 64> A0 = pA1s.pop();
-        aie::block_vector<bfp16ebs8, 64> A1 = pA2s.pop();
-        aie::block_vector<bfp16ebs8, sizeB> B0 = pB1bfp16.pop();
-        aie::block_vector<bfp16ebs8, sizeB> B1 = pB2bfp16.pop();
+        aie::block_vector<bfp16ebs8, 64> A0 = pAs.pop();
+        aie::block_vector<bfp16ebs8, 64> A1 = pAs.pop();
+        aie::block_vector<bfp16ebs8, sizeB> B0 = pBs.pop();
+        aie::block_vector<bfp16ebs8, sizeB> B1 = pBs.pop();
         accC00 = mac_8x8_8x8T(A0, B0, accC00);
         accC01 = mac_8x8_8x8T(A0, B1, accC01);
         accC10 = mac_8x8_8x8T(A1, B0, accC10);
@@ -256,8 +255,8 @@ void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
 // openfish experiment gemm_bfp16w_pa (I): fc1's silu output packed as fc2's bfp16ebs8 A tiles. The bf16 values are
 // f32_silu_mul_to_bf16_mn's (same steps); then each 8x8 block [r][t] (rows x output columns) goes through fc2's own A
 // conversion (accfloat(block).to_vector<bfp16ebs8>() under conv_even: one shared exponent per row of 8 columns) and is
-// written m-block-outer: dst = [m_b (DIM_M/8)][n_b (DIM_N/2/8)][72 bytes], the order of fc2's L1 A tile
-// [m_b][k_b] once the memtile places this core's 4 column blocks at k_b = ty * 4 + n_b.
+// written as dst = [m_b / 2][n_b (DIM_N/2/8)][m_b % 2][72 bytes], the order of fc2's paired L1 A tile
+// [m_b / 2][k_b][2] once the memtile places this core's 4 column blocks at k_b = ty * 4 + n_b.
 void f32_silu_mul_to_bfp16_mn(float *src, uint8_t *dst) {
   KTRACE_BEGIN(OUT_CONVERT);
   constexpr unsigned VW = 16;
@@ -294,15 +293,19 @@ void f32_silu_mul_to_bfp16_mn(float *src, uint8_t *dst) {
     aie::vector<bfloat16, VW> result = aie::mul(silu, u);
     aie::store_v(yb + i, result);
   }
-  // 3. fc2's A conversion, blocks re-ordered m-outer. yb's block (n_b, m_b) sits at (n_b * MB + m_b) * 64.
+  // 3. fc2's A conversion, blocks re-ordered [m-block pair][n_b][2] (the packed fc2 kernel reads rows z, z + 1 of a
+  // K step from one stream). yb's block (n_b, m_b) sits at (n_b * MB + m_b) * 64.
   ::aie::set_rounding(round_mode);
   aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(reinterpret_cast<bfp16ebs8 *>(dst));
-  for (unsigned mb = 0; mb < MB; ++mb) {
+  for (unsigned mp = 0; mp < MB / 2; ++mp) {
     for (unsigned nb = 0; nb < NBH; ++nb) {
+     for (unsigned h = 0; h < 2; ++h) {
+      const unsigned mb = 2 * mp + h;
       aie::vector<bfloat16, 64> v = aie::load_v<64>(yb + (nb * MB + mb) * 64);
       aie::accum<accfloat, 64> a;
       a = v;  // as fc2's `accA0 = A0`
       out.push(a.template to_vector<bfp16ebs8>());
+     }
     }
   }
   KTRACE_END(OUT_CONVERT);

@@ -4,8 +4,8 @@ inputs, slorado's launch sizes (M 32,768), herd 8x4.
 
   default: fc1 = kernels/gemm_bfp16w silu_mul, resident A (tiles 64/64/64, 4 column blocks per segment) -> C bf16
            [M, 2048]; fc2 = kernels/gemm_bfp16w (tiles 64/64/128/512) on C
-  packed:  fc1 = the same with epilogue silu_mul_bfp16 -> C as fc2's packed A tiles [M/64, 16, 9216] bytes;
-           fc2 = a_bfp16 (pops A blocks) on those bytes
+  packed:  fc1 = the same with epilogue silu_mul_bfp16 -> C as fc2's packed A tiles [M/64, 16, 9216] bytes (row-block pairs);
+           fc2 = a_bfp16 (pops A blocks; B in column-block pairs) on those bytes
 PASS = fc2's output is bit-identical. Also: kernel ms per launch of all four, and the bytes between the two.
 
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
@@ -78,6 +78,8 @@ def worker(kind, d, compile_only):
         a = np.load(src)
         a = a if packed else a.view(bfloat16)
         b = mm.pack_b_bfp16ebs8(w2, cfg["tn"], cfg["tk1"])
+        if packed:
+            b = mm.pairs_b(b, cfg["tn"], cfg["tk1"])  # the packed-A kernel reads B in column-block pairs
         out0 = np.zeros((M, N2), bfloat16)
     inv = be.load(art)
     try:
