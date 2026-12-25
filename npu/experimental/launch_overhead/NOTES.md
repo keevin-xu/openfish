@@ -59,3 +59,51 @@ Reading:
   - norms: 3.45 ms × 72 calls ≈ 0.25 s;
   - wqkv / out_proj: some more.
   - Copies of non-pool inputs need one staging buffer per launch (or per call) to stay in flight.
+
+## 2026-12-25 — step 2: in-flight launches in nn_npu (ledger R62)
+
+openfish 32912a0, slorado 6a6f393. Off unless `OPENFISH_NPU_INFLIGHT=1`. Binaries `~/p0/bin/exp-inflight`:
+rocm-npu a0b9804c, trace 167f3cbe, cpu 6c783ffe.
+
+`linear_dev_impl` (every zero-copy GEMM) and `run_rows_dev` (addrmsnorm, rmsnorm, rope) changes:
+- Each launch range gets a cached `xrt::run` per (input range, output range). Ranges are XRT sub-buffers of pool
+  entries.
+- Arguments are set once. The GEMM weight is re-bound only when it changes.
+- Inputs / outputs that are not pool tensors use a call-sized staging tensor from the pool, one slot per launch.
+  For rope_a, the table columns are written into every slot when the staging is allocated.
+- Per call:
+  1. queue the input copies and the guard markers of every launch;
+  2. one hip sync;
+  3. for each launch: sync its input, then start;
+  4. for each launch: wait, then sync its output;
+  5. one guard check over all launch tails;
+  6. queue the output copies.
+- The stats line gains "in flight N (M runs created)".
+
+Run with `OPENFISH_NPU_CHAIN=1 OPENFISH_NPU_INFLIGHT=1` (`2026-12-25_203056_exp-inflight_50`, ref R59 FASTQ):
+- Basecalls **50/50 identical to R59**, 164,419 bases, so the accuracy is R59's.
+- Inference **16.756 s** (R59 18.634 s, −1.88 s, −10%), wall 18.72 s, peak RSS 1.81 GB, 54.7 W.
+- Guard waited 0 times in every op.
+- Cached runs created: addrmsnorm 64, conv 9, fc1 8, crf 8, wqkv / out_proj / fc2 / upsample 4 each.
+
+| stage (s) | R59 | in flight | Δ |
+|---|---|---|---|
+| conv_stack | 2.547 | 2.257 | −0.29 |
+| wqkv (mm) | 1.947 | 1.719 | −0.23 |
+| out_proj | 0.900 | 0.892 | −0.01 |
+| norm1 | 1.122 | 0.970 | −0.15 |
+| ff | 4.720 | 3.860 | −0.86 |
+| norm2 | 0.982 | 0.672 | −0.31 |
+| crf | 0.579 | 0.665 | +0.09 |
+| inference | 18.634 | 16.756 | −1.88 |
+
+Traced run (`2026-12-25_203137_exp-inflight_trace`):
+- 17.57 s (R60 traced 18.58 s), 50/50 identical.
+- Device time: NPU busy 6.97 s, iGPU 7.77 s, neither **2.83 s** (R60 4.57 s). In ff: NPU 3.27 s, neither **0.50 s**
+  (R60 1.41 s).
+- NPU-run time summed over launches: addrmsnorm 1.106 -> 0.818 s, because submissions now overlap.
+- The remaining host gaps are mostly waits for queued iGPU work (cast / copy kernels): conv 0.99, out_proj 0.40,
+  wqkv 0.28, rmsnorm 0.23 s. That is Z (iGPU/NPU overlap) territory.
+- The tree check reports FAIL for two reasons, neither an error:
+  - it expects one `launch` marker per launch, and the in-flight path has one `ph:npu_run` span per call instead;
+  - `setup:alloc under stage:ff`, as in R60.

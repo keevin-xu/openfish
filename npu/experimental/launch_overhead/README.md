@@ -151,3 +151,15 @@ come back every layer.
   Then the 50-read check with a trace. Estimate: ≈0.8 s in ff + ≈0.25 s in the norms, plus wqkv / out_proj.
 - 5 then reduces to dropping the per-call guard and syncs on NPU -> NPU hand-offs, once a stress run with iGPU load
   shows no stale tails.
+
+## After step 2 (2026-12-25, R62; NOTES.md)
+
+- **Step 2 done.** `OPENFISH_NPU_INFLIGHT=1` with `OPENFISH_NPU_CHAIN=1`:
+  - basecalls 50/50 identical to R59;
+  - inference 18.63 -> 16.76 s;
+  - in ff, "neither device busy" went 1.41 -> 0.50 s.
+- **Not promoted yet.** Promoting means setting both flags in `configs/default.env` and rebuilding `~/p0/bin/default`.
+- **What is left:**
+  - Host gaps that wait for queued iGPU casts / copies (conv, out_proj, wqkv, norm). That is Z.
+  - 5: dropping the per-call guard and syncs on NPU -> NPU hand-offs, under a stress run with iGPU load.
+  - 1 and 2b are now small: the launches inside a call already run back to back.
