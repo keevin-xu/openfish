@@ -295,3 +295,20 @@ Branch npu-exp-microkernels, slorado 16920aa / openfish 235574c. Check run with 
 
 Rollback: `OPENFISH_NPU_GEMM_ARTIFACTS_WQKV=` (empty) or remove the line: wqkv goes back to the tuned kernel and rope
 runs again. Old binaries: `~/p0/bin/default-2026-12-24-r47/`.
+
+## NPU-side candidates after the 21.6 s default — 2026-12-24 (after R52)
+
+Where the NPU time goes in R52 (`[nn_npu]` stats, kernel s / launches): fc1 + silu_mul 3.13 / 144, rmsnorm 1.27 /
+1,152, conv 1.26 / 288, wqkv + rope 1.19 / 144, fc2 1.13 / 144, residual 0.71 / 1,152, out_proj 0.36 / 72, crf 0.34 /
+16, upsample 0.04 / 8; ~9.4 s of kernel. Continues the A-F list above (E and F still open). Savings are estimates, not
+measured; G and I overlap.
+
+| # | change | kind | est. saving | notes |
+|---|---|---|---|---|
+| G | GEMMs read less from memory: for the K = 512 GEMMs (fc1, wqkv, out_proj, crf, upsample) keep the segment's A rows in L2 while sweeping all N blocks, instead of reloading A for every N block | design (`.py`), our kernel | 1-2 s | The launch grid is (M blocks, N blocks) and each segment loads its own A and B slabs (`matmul_bf16_x_bfp16.py:262-330`), so A is re-read N / l2_n times and B M / l2_m times. On paper one fc1 launch moves ~0.7-0.8 GB in 21.7 ms (~32-38 GB/s), about what axpy reaches (24 MB in 0.61 ms, ~39 GB/s), which fits the 34-38% waiting; wqkv also got 16% slower in R52 when its A grew 25%. A slab per memtile at K = 512: ~64 KB, fits. Not the same as C (C was double-buffering, which the compiler already does). Confirm the bandwidth reading first (ktrace shim vs memtile waits, or the variant itself) |
+| H | Fused residual + rmsnorm with a hand-written C++ microkernel (B's design, `rope_rows.cc`-style 16-lane ops) | new microkernel + B | 1.2-1.8 s | B found the per-row math (~1.2 us per row per core, DSL-generated, half copies) is the limit, not transfers. With cheap math the kernel becomes memory-bound: ~0.6 ms per 8,192 rows (24 MB at ~39 GB/s) vs 1.23 (B v3) / ~1.45 (axpy + rmsnorm today); kernel 1.98 -> ~0.7 s, plus B's removed copies (~0.55 s) |
+| I | bfp16 activations into the GEMMs from our own producers (E generalized): fc1's epilogue packs for fc2 (E), the H kernel packs for wqkv and fc1 | epilogue / microkernel + packed-A GEMM layout | 0.5-1 s | A bytes x 0.56 and no in-kernel A conversion; can stay bit-identical if the packing rounding matches the in-kernel conversion. Pays only if G's bandwidth reading holds |
+| J | conv: im2col inside the kernel (and/or wider tiles for the narrow N = 64 / 128 GEMMs) | design + microkernel | 0.4-0.8 s | 1.26 s in 288 launches (4.4 ms each); the im2col'd A is several times the conv input, so the kernel reads far more than it needs. ktrace per conv layer first |
+| K | GEMM inner loop: 4 `vmac` in 6 bundles per K step | microkernel | later | Matters only once G makes the GEMMs compute-bound |
+
+Suggested order: G first (largest, and its result decides I), H independent of it.
