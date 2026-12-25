@@ -47,6 +47,8 @@ uint64_t npu_gemm_out_n(const char *op, uint64_t K, uint64_t N);
 // rope_a (wqkv + rope): table rows when op's K x N GEMM kernel has the rope epilogue, else 0; and its [rows, cols]
 // fp32 [cos | sin] table, set once before the first call
 uint64_t npu_gemm_rope_rows(const char *op, uint64_t K, uint64_t N);
+// bit 1: op's GEMM writes packed bfp16 A tiles for the next GEMM; bit 2: it reads them (zero-copy path)
+int npu_gemm_packed(const char *op, uint64_t K, uint64_t N);
 void npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, const float *weight, uint64_t rows, uint64_t K,
                              uint64_t N);

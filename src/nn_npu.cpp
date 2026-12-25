@@ -179,6 +179,13 @@ void guard_arm(xrt::bo &bo, void *map, uint64_t bytes) {
 }
 
 bool guard_marked(const void *p, uint64_t g, uint64_t elem_bytes) {
+    if (elem_bytes == 1) {  // packed bfp16 bytes: any 0xFF pair can be real data, so only an all-marker tail is stale
+        const uint8_t *q = static_cast<const uint8_t *>(p);
+        for (uint64_t i = 0; i < g; ++i) {
+            if (q[i] != 0xFFu) return false;
+        }
+        return true;
+    }
     if (elem_bytes == 4) {
         const uint32_t *q = static_cast<const uint32_t *>(p);
         for (uint64_t i = 0; i < g / 4; ++i) {
@@ -300,6 +307,11 @@ struct gemm_kernel_t {
     uint64_t k_ext = 0, lut_rows = 0, rope_cols = 0;
     bool zc_a_table = false;             // rope_a: the table columns are in zc_a
     uint64_t tile_n = 0, tile_k_l1 = 0;  // bfp16w weight packing
+    // packed activations between fc1 and fc2 (experimental/gemm_bfp16w_pa): pack_out = C is bfp16 A tiles for the next
+    // GEMM ((out_n * 9 / 8) bytes per row, 64-row groups); a_bfp16 = A is such tiles (k * 9 / 8 bytes per row);
+    // b_pairs = B blocks in column-block pairs [n_b / 2][k_b][2] within each tile
+    bool pack_out = false, a_bfp16 = false, b_pairs = false;
+    uint64_t tile_m = 0;
     xrt::device device;
     xrt::elf elf;
     xrt::hw_context ctx;
@@ -333,6 +345,10 @@ struct gemm_kernel_t {
           a(bo_a.map<uint16_t *>()),
           run(kernel) {
         run.set_arg(0, bo_a);
+        pack_out = json.find("\"pack_out\"") != std::string::npos;
+        a_bfp16 = json.find("\"a_bfp16\"") != std::string::npos;
+        b_pairs = json.find("\"b_pairs\"") != std::string::npos;
+        if (json.find("\"tile_m\"") != std::string::npos) tile_m = std::stoull(manifest_field(json, "tile_m"));
         if (method == "bfp16w") {
             tile_n = std::stoull(manifest_field(json, "tile_n"));
             tile_k_l1 = std::stoull(manifest_field(json, "tile_k_l1"));
@@ -640,6 +656,20 @@ static gemm_kernel_t &gemm_prepare(const char *op, const float *weight, uint64_t
         parallel_for(nb, std::min<int>(g_threads, (int)nb), [&](uint64_t lo, uint64_t hi) {
             npu_bfp16::pack_weight(wr.data(), N, KP, g.tile_n, g.tile_k_l1, b, lo, hi, mode);
         });
+        if (g.b_pairs) {  // each tile's 72-byte blocks [n_b][k_b] -> [n_b / 2][k_b][n_b % 2]
+            const uint64_t blk = 8 * npu_bfp16::kRecordBytes, nbt = g.tile_n / 8, kbt = g.tile_k_l1 / 8;
+            if (nbt % 2 || tb != nbt * kbt * blk) throw std::runtime_error("b_pairs: tile shape");
+            parallel_for(nb * kbs, g_threads, [&](uint64_t lo, uint64_t hi) {
+                std::vector<uint8_t> tmp(tb);
+                for (uint64_t t = lo; t < hi; ++t) {
+                    uint8_t *tile = b + t * tb;
+                    for (uint64_t n = 0; n < nbt; ++n)
+                        for (uint64_t kk = 0; kk < kbt; ++kk)
+                            std::memcpy(&tmp[(((n / 2) * kbt + kk) * 2 + n % 2) * blk], tile + (n * kbt + kk) * blk, blk);
+                    std::memcpy(tile, tmp.data(), tb);
+                }
+            });
+        }
         if (ropea) {
             for (uint64_t j = 0; j < nb; ++j) {
                 uint8_t *rot = b + (j * kbs + K / g.tile_k_l1) * tb, *skip = rot + tb;
@@ -697,8 +727,8 @@ static void linear_impl(const char *op, const In *x, Out *out, const float *weig
         npu_stats_t *sp = nullptr;
         gemm_kernel_t &g = gemm_prepare(op, weight, K, N, sp);
         npu_stats_t &stats = *sp;
-        if (g.out_n != g.n || !g.epilogue.empty()) {
-            throw std::runtime_error("GEMM with a fused epilogue is only supported on the zero-copy path");
+        if (g.out_n != g.n || !g.epilogue.empty() || g.pack_out || g.a_bfp16) {
+            throw std::runtime_error("GEMM with a fused epilogue or packed activations is only supported on the zero-copy path");
         }
         gemm_bind_host(g);
 
@@ -1318,6 +1348,26 @@ uint64_t npu_gemm_rope_rows(const char *op, uint64_t K, uint64_t N) {
     }
 }
 
+// Packed activations (experimental/gemm_bfp16w_pa): bit 1 = op's GEMM writes bfp16 A tiles for the next GEMM
+// (manifest pack_out), bit 2 = it reads them (a_bfp16); 0 = plain bf16 or no manifest.
+int npu_gemm_packed(const char *op, uint64_t K, uint64_t N) {
+    try {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        const int f = (json.find("\"pack_out\"") != std::string::npos ? 1 : 0) |
+                      (json.find("\"a_bfp16\"") != std::string::npos ? 2 : 0);
+        static std::unordered_map<std::string, bool> told;
+        if (f && !told[op]) {
+            fprintf(stderr, "[nn_npu] %s: GEMM %lux%lu %s packed bfp16 activations\n", op, (unsigned long)K,
+                    (unsigned long)N, f & 1 ? "writes" : "reads");
+            told[op] = true;
+        }
+        return f;
+    } catch (const std::exception &e) {
+        return 0;
+    }
+}
+
 // rope_a: the [rows, cols] fp32 table of [cos | sin] (row = position) for op's fused GEMM, kept as bf16. Set before the
 // first call; written into the kernel's shared A' buffer once.
 std::unordered_map<std::string, std::vector<uint16_t>> g_rope_tables;
@@ -1434,7 +1484,15 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         // rope_a: A' rows are KA = k_ext columns (x, then the table row and zeros, written once below)
         const bool ropea = g.epilogue == "rope_a";
         const uint64_t KA = ropea ? g.k_ext : K;
-        const uint64_t m = g.m, ON = g.out_n, eb = sizeof(Out), a_bytes = m * KA * sizeof(uint16_t), c_bytes = m * ON * eb;
+        // bytes per row: A (bf16, or packed bfp16 tiles), C (Out, or packed bfp16 tiles for the next GEMM)
+        const uint64_t a_row = g.a_bfp16 ? K * 9 / 8 : KA * sizeof(uint16_t);
+        const uint64_t c_row = g.pack_out ? g.out_n * 9 / 8 : g.out_n * sizeof(Out);
+        if ((g.a_bfp16 || g.pack_out) && (f32 || ropea || !g.tile_m || g.m % g.tile_m || rows % g.tile_m)) {
+            throw std::runtime_error("packed activations: bf16 out, no rope, rows a multiple of tile_m");
+        }
+        const uint8_t *dxb = reinterpret_cast<const uint8_t *>(dx);
+        uint8_t *doutb = reinterpret_cast<uint8_t *>(dout);
+        const uint64_t m = g.m, ON = g.out_n, eb = g.pack_out ? 1 : sizeof(Out), a_bytes = m * a_row, c_bytes = m * c_row;
         shared_ensure(g.zc_a, g.device, a_bytes);
         if (ropea) {
             if (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows) {
@@ -1477,8 +1535,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                                         K * sizeof(uint16_t), m - count);
                 }
             } else {
-                hip_copy_async(g.zc_a.dptr, dx + begin * K, count * K * sizeof(uint16_t));
-                if (count < m) hip_memset_async(bytes_at(g.zc_a, count * K * sizeof(uint16_t)), 0, (m - count) * K * sizeof(uint16_t));
+                hip_copy_async(g.zc_a.dptr, dxb + begin * a_row, count * a_row);
+                if (count < m) hip_memset_async(bytes_at(g.zc_a, count * a_row), 0, (m - count) * a_row);
             }
             guard_arm_dev(zo, c_bytes);
             TRACE_POP();
@@ -1494,7 +1552,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_POP();
             guard_wait_dev({&zo}, c_bytes, eb, stats);
             TRACE_PUSH("ph:out");
-            hip_copy_async(dout + begin * ON, zo.dptr, count * ON * eb);
+            hip_copy_async(doutb + begin * c_row, zo.dptr, count * c_row);
             TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
