@@ -31,6 +31,7 @@ CASES = {
     "plain_1536": (32768, 512, 1536, None),        # wqkv's shape without the rope epilogue
     "plain_1024": (32768, 512, 1024, None),        # upsample
     "plain_512": (65536, 512, 512, None),          # out_proj (2 column blocks)
+    "plain_2048": (32768, 512, 2048, None),        # repro only (8 column blocks)
 }
 
 
