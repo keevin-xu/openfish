@@ -10,6 +10,9 @@
 //   /opt/rocm/bin/hipcc -x hip --offload-arch=gfx1151 -O2 -std=c++17 subrange_bo_test.cpp -lxrt_coreutil -o subrange_bo_test
 //   flock -x -w 600 $HOME/.npu.lock subrange_bo_test <artifacts>/silu.elf main:silu 4194304
 // (a shell without ~/npu-env.sh: ROCm). Exit 0 if every case passes.
+// SUBRANGE_MODE=export (default): each range exported as its own dma-buf (hipMemGetHandleForAddressRange at p + off).
+//   Result 12-25: only offset 0 works; HIP exports the whole allocation, so the kernel reads / writes its start.
+// SUBRANGE_MODE=subbo: the whole allocation imported once, ranges as XRT sub-buffers xrt::bo(parent, size, offset).
 
 #include <hip/hip_runtime.h>
 #include <xrt/xrt_bo.h>
@@ -97,6 +100,14 @@ int main(int argc, char **argv) {
                             {chunk / 2, chunk + chunk / 2, "half-chunk offsets (overlap the first case's ranges)"},
                             {2 << 20, 3 * chunk - (2 << 20), "2 MiB-aligned offsets"},
                             {page, chunk + page, "4 KiB-aligned offsets"}};
+    const char *mode_env = std::getenv("SUBRANGE_MODE");
+    const bool subbo = mode_env && std::string(mode_env) == "subbo";
+    printf("mode %s\n", subbo ? "subbo (XRT sub-buffers of one import)" : "export (one dma-buf per range)");
+    xrt::bo in_parent, out_parent;
+    if (subbo) {
+        in_parent = import_range(dev, in, total, nullptr);
+        out_parent = import_range(dev, out, total, nullptr);
+    }
     std::vector<xrt::bo> keep;
     std::vector<uint8_t> got(total), want(chunk);
     int failed = 0;
@@ -117,8 +128,18 @@ int main(int argc, char **argv) {
         HIPC(hipMemset(out, 0xFF, total));
         HIPC(hipDeviceSynchronize());
         double ms_in = 0, ms_out = 0;
-        xrt::bo bi = import_range(dev, in + c.in_off, chunk, &ms_in);
-        xrt::bo bo = import_range(dev, out + c.out_off, chunk, &ms_out);
+        xrt::bo bi, bo;
+        if (subbo) {
+            auto t1 = clock_type::now();
+            bi = xrt::bo(in_parent, chunk, c.in_off);
+            ms_in = ms_since(t1);
+            t1 = clock_type::now();
+            bo = xrt::bo(out_parent, chunk, c.out_off);
+            ms_out = ms_since(t1);
+        } else {
+            bi = import_range(dev, in + c.in_off, chunk, &ms_in);
+            bo = import_range(dev, out + c.out_off, chunk, &ms_out);
+        }
         bi.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         run.set_arg(0, bi);
         run.set_arg(1, bo);
