@@ -13,6 +13,15 @@ j in [i - 127, i + 128] (attn_window = [127, 128]; TxModel build_attn_window_mas
   flash_win_sw the same with left 128 / right 127 (the order TxModel's unused flash branch passes)
   flash_full   flash, no window (all keys; for timing only)
 
+Step 2 variants (run with TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1; same 12 splits and spans as `current`):
+  v_bias       cached additive f16 bias per split (0 / -inf), built once, instead of the bool mask
+  v_bias16     the same, stored with the key dim padded to a multiple of 16 and sliced (aligned row stride: SDPA
+               need not pad the bias on every call)
+  v_eff        aten._efficient_attention_forward directly on q / k / v views in N T H D (no permute) with the
+               v_bias16 bias, output [N, q, H, D] copied into the [N, T, C] rows
+  v_fix        v_eff with the key span fixed to [qb - 127, qe + 128) (today's span drops each block's last key for
+               its last query row); changes the result, for reference only
+
 Per path: ms per layer call (median of R after warm-up), max / mean |diff| vs `current`, and vs an fp32 reference
 (float32 masked attention). Exit 0 always (it is a survey).
 
@@ -141,6 +150,58 @@ for b, nm in [(SDPBackend.MATH, "math"), (SDPBackend.EFFICIENT_ATTENTION, "effic
     report(f"current/{nm}", lambda b=b: current(b))
 for b, nm in [(SDPBackend.MATH, "math"), (SDPBackend.EFFICIENT_ATTENTION, "efficient")]:
     report(f"full/{nm}", lambda b=b: full(b))
+# ---- step 2 variants ----
+EPS = pad_to((T + SPLITS - 1) // SPLITS, 4)
+spans = []
+for i in range(SPLITS):
+    qb = i * EPS
+    if qb >= T:
+        break
+    qe = min(T, qb + EPS)
+    spans.append((qb, qe, max(0, qb - WL), min(T, qe + WU)))
+spans_fix = [(qb, qe, max(0, qb - WU), min(T, qe + WL)) for qb, qe, _, _ in spans]
+
+
+def make_bias(sp, pad16):
+    out = []
+    for qb, qe, kvb, kve in sp:
+        m = mask[qb:qe, kvb:kve]
+        kl = kve - kvb
+        width = pad_to(kl, 16) if pad16 else kl
+        b = torch.full((qe - qb, width), float("-inf"), device=dev, dtype=torch.float16)
+        b[:, :kl] = torch.zeros((), device=dev, dtype=torch.float16).masked_fill(~m, float("-inf"))
+        out.append(b[:, :kl])
+    return out
+
+
+bias_plain, bias16, bias16_fix = make_bias(spans, False), make_bias(spans, True), make_bias(spans_fix, True)
+
+
+def v_sdpa(biases):
+    p = qkv.permute(2, 0, 3, 1, 4)
+    out = torch.empty(N, T, H * D, device=dev, dtype=qkv.dtype)
+    ov = out.view(N, T, H, D).transpose(1, 2)
+    for (qb, qe, kvb, kve), b in zip(spans, biases):
+        ov[:, :, qb:qe] = F.scaled_dot_product_attention(p[0][:, :, qb:qe], p[1][:, :, kvb:kve], p[2][:, :, kvb:kve],
+                                                         attn_mask=b)
+    return out
+
+
+def v_eff(sp, biases):
+    out = torch.empty(N, T, H * D, device=dev, dtype=qkv.dtype)
+    ov = out.view(N, T, H, D)
+    for (qb, qe, kvb, kve), b in zip(sp, biases):
+        q, k, v = qkv[:, qb:qe, 0], qkv[:, kvb:kve, 1], qkv[:, kvb:kve, 2]  # N L H D views
+        o = torch.ops.aten._efficient_attention_forward(q, k, v, b.expand(N, H, qe - qb, kve - kvb), None, None, None, None,
+                                                        0.0, 0, False, scale=1.0 / math.sqrt(D))[0]
+        ov[:, qb:qe] = o
+    return out
+
+
+report("v_bias", lambda: v_sdpa(bias_plain))
+report("v_bias16", lambda: v_sdpa(bias16))
+report("v_eff", lambda: v_eff(spans, bias16))
+report("v_fix", lambda: v_eff(spans_fix, bias16_fix))
 report("flash_win", lambda: flash(WU, WL))
 report("flash_win_sw", lambda: flash(WL, WU))
 report("flash_full", lambda: flash(-1, -1))
