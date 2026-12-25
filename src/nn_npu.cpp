@@ -1686,10 +1686,14 @@ void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const fl
     }
 }
 // Row kernels (rmsnorm: X, W, Y; rope: src, lut, dst) with x and y in iGPU memory; b stays a host-uploaded constant.
-static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, uint16_t *dy, uint64_t rows, const float *bconst) {
+// dx2 (addrmsnorm: XY, W, O): a second input; A's rows are [dx row | dx2 row] (2n wide), written by two strided copies.
+static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, uint16_t *dy, uint64_t rows, const float *bconst,
+                         const uint16_t *dx2 = nullptr) {
     rows_upload_b(k, stats, bconst);
     const uint64_t n = k.n, bytes = k.m * n * sizeof(uint16_t);
-    shared_ensure(k.zc_a, k.device, bytes);
+    const uint64_t an = dx2 ? 2 * n : n, a_bytes = k.m * an * sizeof(uint16_t);  // A row width
+    if (k.a != k.m * an) throw std::runtime_error(k.name + ": manifest a != m * " + std::to_string(an));
+    shared_ensure(k.zc_a, k.device, a_bytes);
     shared_ensure(k.zc_c, k.device, bytes);
     k.run.set_arg(0, k.zc_a.bo);
     k.run.set_arg(2, k.zc_c.bo);
@@ -1700,8 +1704,14 @@ static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, u
         TRACE_SCOPE("launch");
         auto t1 = clock_type::now();
         TRACE_PUSH("ph:in");
-        hip_copy_async(k.zc_a.dptr, dx + begin * n, count * n * sizeof(uint16_t));
-        if (count < k.m) hip_memset_async(bytes_at(k.zc_a, count * n * sizeof(uint16_t)), 0, (k.m - count) * n * sizeof(uint16_t));
+        if (dx2) {
+            const uint64_t rb = n * sizeof(uint16_t);
+            hip_copy_2d_async(k.zc_a.dptr, 2 * rb, dx + begin * n, rb, rb, count);
+            hip_copy_2d_async(bytes_at(k.zc_a, rb), 2 * rb, dx2 + begin * n, rb, rb, count);
+        } else {
+            hip_copy_async(k.zc_a.dptr, dx + begin * n, count * n * sizeof(uint16_t));
+        }
+        if (count < k.m) hip_memset_async(bytes_at(k.zc_a, count * an * sizeof(uint16_t)), 0, (k.m - count) * an * sizeof(uint16_t));
         guard_arm_dev(k.zc_c, bytes);
         TRACE_POP();
         hip_sync();
@@ -1747,6 +1757,34 @@ void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy,
     }
 }
 
+// Fused deepnorm residual + RMSNorm (experimental/add_rmsnorm_cc): out = rmsnorm(alpha * x + y) * weight, x = the
+// residual stream, y = the sublayer's output, bf16 in iGPU memory. Kernel "addrmsnorm_n<N>" (args XY [m, 2N], W, O);
+// alpha is compiled into the kernel (manifest alpha_bits must match).
+void addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, const float *weight, uint16_t *dout,
+                             uint64_t rows, uint64_t N) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:addrmsnorm");
+    try {
+        kernel3_t &k = get_kernel3("addrmsnorm_n" + std::to_string(N));
+        if (k.n != N || k.b != N) throw std::runtime_error("addrmsnorm shape mismatch");
+        static std::unordered_map<kernel3_t *, uint16_t> checked;
+        if (!checked.count(&k)) {
+            const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS_ADDRMSNORM");
+            if (!dir || !*dir) dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
+            const std::string json = read_file(std::string(dir) + "/" + k.name + ".json");
+            checked[&k] = (uint16_t)std::stoul(manifest_field(json, "alpha_bits"), nullptr, 0);
+        }
+        if (checked[&k] != f32_to_bf16(alpha)) {
+            throw std::runtime_error("addrmsnorm: kernel alpha (bf16 bits " + std::to_string(checked[&k]) +
+                                     ") != the model's (" + std::to_string(f32_to_bf16(alpha)) + ")");
+        }
+        run_rows_dev(k, op_stats("addrmsnorm"), dx, dout, rows, weight, dy);
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("addrmsnorm_npu_dev: %s", e.what());
+        exit(EXIT_FAILURE);
+    }
+}
+
 void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint64_t rows, uint64_t head_dim) {
     std::lock_guard<std::mutex> guard(g_mutex);
     TRACE_SCOPE("npu:rope");
@@ -1780,6 +1818,9 @@ void axpy_npu_dev_bf16(float, const uint16_t *, const uint16_t *, uint16_t *, ui
 void silu_npu_dev_bf16(const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }
 void rmsnorm_npu_dev_bf16(const uint16_t *, const float *, uint16_t *, uint64_t, uint64_t) { zerocopy_unavailable(); }
 void rope_npu_dev_bf16(const uint16_t *, const float *, uint16_t *, uint64_t, uint64_t) { zerocopy_unavailable(); }
+void addrmsnorm_npu_dev_bf16(float, const uint16_t *, const uint16_t *, const float *, uint16_t *, uint64_t, uint64_t) {
+    zerocopy_unavailable();
+}
 void rms_qkv_rope_npu_dev_bf16(const uint16_t *, const float *, const float *, const float *, uint16_t *, uint16_t *, uint16_t *,
                                uint16_t *, uint64_t, uint64_t) {
     zerocopy_unavailable();

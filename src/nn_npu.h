@@ -58,6 +58,9 @@ void axpy_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, uint
 void silu_npu_dev_bf16(const uint16_t *dx, uint16_t *dout, uint64_t n);
 void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy, uint64_t rows, uint64_t N);
 void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint64_t rows, uint64_t head_dim);
+// out = rmsnorm(alpha * x + y) * weight (x = residual stream, y = sublayer output), [rows, N] bf16 each
+void addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, const float *weight, uint16_t *dout,
+                             uint64_t rows, uint64_t N);
 void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const float *wqkv, const float *lut, uint16_t *dnormed,
                                uint16_t *dq, uint16_t *dk, uint16_t *dv, uint64_t rows, uint64_t T);
 
