@@ -95,11 +95,6 @@ import matmul_bf16_x_bfp16 as mm  # noqa: E402
 module = mm.build_module(M, K_EXT, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
                          TILE["herd_m"], TILE["herd_n"], epilogue=None if args.epilogue == "none" else args.epilogue,
                          **({"a_resident": True, "n_per_seg": NPS} if NPS else {}),
-    **({"pack_out": True, "out_layout": "bfp16 A tiles of the next GEMM: [m / tile_m, out_n / (herd_n * tile_n / 2), "
-        "tile_m / 16, herd_n, row-block pairs]; tile_k_l1 of the consumer = herd_n * tile_n / 2"} if pack else {}),
-    **({"a_bfp16": True, "b_pairs": True,
-        "in_layout": "bfp16 A tiles [m / tile_m, k / tile_k_l1, row-block pairs]; B blocks in column-block pairs"}
-       if args.a_bfp16 else {}),
                          **({"a_bfp16": True} if args.a_bfp16 else {}))
 backend = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                      instance_name="matmul_bf16_x_bfp16")
@@ -116,6 +111,11 @@ manifest = {
     "tile_bytes": mm.bfp_tile_bytes(TILE["tile_n"], TILE["tile_k_l1"]),
     "herd": f"{TILE['herd_m']}x{TILE['herd_n']}",
     **({"a_resident": True, "n_per_seg": NPS} if NPS else {}),
+    **({"pack_out": True, "out_layout": "bfp16 A tiles of the next GEMM: [m / tile_m, out_n / (herd_n * tile_n / 2), "
+        "tile_m / 16, herd_n, row-block pairs]; tile_k_l1 of the consumer = herd_n * tile_n / 2"} if pack else {}),
+    **({"a_bfp16": True, "b_pairs": True,
+        "in_layout": "bfp16 A tiles [m / tile_m, k / tile_k_l1, row-block pairs]; B blocks in column-block pairs"}
+       if args.a_bfp16 else {}),
     "args": "A_bf16,B_bfp16ebs8_packed,C_bf16" + (" (N/2 columns)" if silu else ""),
     **({"epilogue": "silu_mul", "out_n": N // 2, "weight_rows": f"interleaved [y | gate] per {TILE['tile_n'] // 2}"}
        if silu else {}),
