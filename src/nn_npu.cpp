@@ -49,6 +49,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <sstream>
@@ -149,6 +150,7 @@ struct npu_stats_t {
     uint64_t guard_retried = 0, guard_polls = 0, guard_timeouts = 0;  // stale-output guard (below)
     double guard_wait = 0;
     uint64_t zc_launches = 0;  // launches that took the zero-copy path
+    uint64_t chain_in = 0, chain_out = 0;  // launches that read / wrote a pool tensor in place (L: no copy)
 };
 
 // Stale-output guard (development_progress/debug_log.md 2026-10-24): after run.wait() + bo.sync(FROM_DEVICE), the
@@ -386,10 +388,12 @@ void print_stats() {
         }
         fprintf(stderr,
                 "[nn_npu] %s: %lu calls, %lu launches, %lu elements; host in %.3f s, kernel %.3f s (%.1f ms/launch), host out %.3f s; "
-                "stale-output guard: %lu launches waited (%lu re-syncs, %.4f s, %lu timeouts); zero-copy launches %lu\n",
+                "stale-output guard: %lu launches waited (%lu re-syncs, %.4f s, %lu timeouts); zero-copy launches %lu; "
+                "chained in / out %lu / %lu\n",
                 it.first.c_str(), (unsigned long)s.calls, (unsigned long)s.launches, (unsigned long)s.elements, s.t_in,
                 s.t_kernel, 1e3 * s.t_kernel / std::max<uint64_t>(s.launches, 1), s.t_out, (unsigned long)s.guard_retried,
-                (unsigned long)s.guard_polls, s.guard_wait, (unsigned long)s.guard_timeouts, (unsigned long)s.zc_launches);
+                (unsigned long)s.guard_polls, s.guard_wait, (unsigned long)s.guard_timeouts, (unsigned long)s.zc_launches,
+                (unsigned long)s.chain_in, (unsigned long)s.chain_out);
     }
 }
 
@@ -1420,6 +1424,71 @@ void shared_ensure(shared_buf_t &s, xrt::device &device, uint64_t bytes) {
 
 uint8_t *bytes_at(const shared_buf_t &s, uint64_t off) { return static_cast<uint8_t *>(s.dptr) + off; }
 
+// L (chain NPU buffers): tensors that live in NPU-visible iGPU memory. The caller (TxModel) allocates NPU -> NPU
+// hand-offs here (npu_shared_alloc); an op whose input or output rows lie inside a live entry binds an XRT sub-buffer
+// of it for that launch instead of copying through its own staging buffer. One whole-allocation import per entry: HIP
+// exports a sub-range as the whole allocation, XRT sub-buffers work (test/subrange_bo_test.cpp, 12-25). Entries are
+// kept and reused by size (best fit within 2x); a freed entry can be handed out again at once because every NPU launch
+// waits for queued iGPU work first (hip_sync) and iGPU work is ordered on one stream.
+struct pool_entry_t {
+    shared_buf_t buf;
+    bool in_use = false;
+};
+std::mutex g_pool_mutex;
+std::vector<std::unique_ptr<pool_entry_t>> g_pool;
+uint64_t g_pool_bytes = 0;
+
+void *pool_alloc(uint64_t bytes) {
+    static xrt::device device(0);
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    pool_entry_t *best = nullptr;
+    for (auto &e : g_pool) {
+        if (!e->in_use && e->buf.bytes >= bytes && e->buf.bytes <= 2 * bytes && (!best || e->buf.bytes < best->buf.bytes)) {
+            best = e.get();
+        }
+    }
+    if (!best) {
+        g_pool.push_back(std::make_unique<pool_entry_t>());
+        best = g_pool.back().get();
+        shared_ensure(best->buf, device, bytes);
+        g_pool_bytes += bytes;
+        if (std::getenv("OPENFISH_NPU_POOL_VERBOSE")) {
+            fprintf(stderr, "[nn_npu] pool: +%.1f MB (%zu entries, %.1f MB)\n", bytes / 1e6, g_pool.size(), g_pool_bytes / 1e6);
+        }
+    }
+    best->in_use = true;
+    return best->buf.dptr;
+}
+
+void pool_free(void *p) {
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    for (auto &e : g_pool) {
+        if (e->buf.dptr == p) {
+            e->in_use = false;
+            return;
+        }
+    }
+    fprintf(stderr, "[nn_npu] pool: free of a pointer it did not hand out\n");
+}
+
+// [p, p + bytes) as a sub-buffer of the live pool entry holding it; false if it is not pool memory, runs past the
+// entry, or is not page-aligned (then the caller copies as before).
+bool pool_view(const void *p, uint64_t bytes, shared_buf_t &view) {
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    const uint8_t *q = static_cast<const uint8_t *>(p);
+    for (auto &e : g_pool) {
+        const uint8_t *base = static_cast<const uint8_t *>(e->buf.dptr);
+        if (!e->in_use || q < base || q + bytes > base + e->buf.bytes) continue;
+        const uint64_t off = q - base;
+        if (off % 4096) return false;
+        view.dptr = const_cast<uint8_t *>(q);
+        view.bytes = bytes;
+        view.bo = xrt::bo(e->buf.bo, bytes, off);
+        return true;
+    }
+    return false;
+}
+
 // Stale-output guard for shared outputs: the iGPU writes the marker (async, before the launch's hip_sync) and, after
 // the launch, reads every output's tail back in one sync.
 void guard_arm_dev(shared_buf_t &s, uint64_t bytes) {
@@ -1525,8 +1594,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         shared_buf_t &zo = f32 ? g.zc_c32 : g.zc_c16;
         shared_ensure(zo, g.device, c_bytes);
         gemm_bind_host(g);  // the output this call does not read stays host-mapped (fused-cast has both)
-        g.run.set_arg(0, g.zc_a.bo);
-        g.run.set_arg(f32 || g.method == "bfp16w" ? 2 : 3, zo.bo);
+        const int c_arg = f32 || g.method == "bfp16w" ? 2 : 3;
 
         const uint64_t launches = (rows + m - 1) / m;
         for (uint64_t l = 0; l < launches; ++l) {
@@ -1535,7 +1603,17 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_SCOPE("launch");
             auto t1 = clock_type::now();
             TRACE_PUSH("ph:in");
-            if (ropea) {  // x rows into A' (pitch KA); the table columns stay
+            // L: input / output rows already in a pool tensor (whole m-row launch range) -> bind them, no copy
+            shared_buf_t va, vc;
+            const bool bind_a = !ropea && pool_view(dxb + begin * a_row, a_bytes, va);
+            const bool bind_c = pool_view(doutb + begin * c_row, c_bytes, vc);
+            shared_buf_t &ai = bind_a ? va : g.zc_a, &co = bind_c ? vc : zo;
+            g.run.set_arg(0, ai.bo);
+            g.run.set_arg(c_arg, co.bo);
+            stats.chain_in += bind_a;
+            stats.chain_out += bind_c;
+            if (bind_a) {
+            } else if (ropea) {  // x rows into A' (pitch KA); the table columns stay
                 hip_copy_2d_async(g.zc_a.dptr, KA * sizeof(uint16_t), dx + begin * K, K * sizeof(uint16_t), K * sizeof(uint16_t),
                                   count);
                 if (count < m) {
@@ -1546,21 +1624,21 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                 hip_copy_async(g.zc_a.dptr, dxb + begin * a_row, count * a_row);
                 if (count < m) hip_memset_async(bytes_at(g.zc_a, count * a_row), 0, (m - count) * a_row);
             }
-            guard_arm_dev(zo, c_bytes);
+            guard_arm_dev(co, c_bytes);
             TRACE_POP();
             hip_sync();
             TRACE_PUSH("ph:sync_to");
-            g.zc_a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            ai.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
             TRACE_POP();
             auto t2 = clock_type::now();
             launch_wait(g.run, op);
             auto t3 = clock_type::now();
             TRACE_PUSH("ph:sync_from");
-            zo.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            co.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
             TRACE_POP();
-            guard_wait_dev({&zo}, c_bytes, eb, stats);
+            guard_wait_dev({&co}, c_bytes, eb, stats);
             TRACE_PUSH("ph:out");
-            hip_copy_async(doutb + begin * c_row, zo.dptr, count * c_row);
+            if (!bind_c) hip_copy_async(doutb + begin * c_row, zo.dptr, count * c_row);
             TRACE_POP();
             auto t4 = clock_type::now();
             stats.t_in += std::chrono::duration<double>(t2 - t1).count();
@@ -1649,6 +1727,16 @@ void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const flo
                            uint64_t N) {
     linear_dev_impl(op, static_cast<const uint16_t *>(dx), static_cast<uint16_t *>(dout), w, rows, K, N, true);
 }
+
+void *npu_shared_alloc(uint64_t bytes) {
+    try {
+        return pool_alloc(bytes);
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("npu_shared_alloc: %s", e.what());
+        exit(EXIT_FAILURE);
+    }
+}
+void npu_shared_free(void *p) { pool_free(p); }
 
 // silu_mul: kernel args (gate, up, out)
 void silu_mul_npu_dev_bf16(const uint16_t *dgate, const uint16_t *dup, uint16_t *dout, uint64_t total) {
@@ -1757,16 +1845,16 @@ void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const fl
 }
 // Row kernels (rmsnorm: X, W, Y; rope: src, lut, dst) with x and y in iGPU memory; b stays a host-uploaded constant.
 // dx2 (addrmsnorm: XY, W, O): a second input; A's rows are [dx row | dx2 row] (2n wide), written by two strided copies.
+// xy: dx already holds those [x | y] rows (2n wide; addrmsnorm_npu_dev_xy).
+// L: an input or output range already in a pool tensor is bound in place (no copy).
 static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, uint16_t *dy, uint64_t rows, const float *bconst,
-                         const uint16_t *dx2 = nullptr) {
+                         const uint16_t *dx2 = nullptr, bool xy = false) {
     rows_upload_b(k, stats, bconst);
     const uint64_t n = k.n, bytes = k.m * n * sizeof(uint16_t);
-    const uint64_t an = dx2 ? 2 * n : n, a_bytes = k.m * an * sizeof(uint16_t);  // A row width
+    const uint64_t an = dx2 || xy ? 2 * n : n, a_bytes = k.m * an * sizeof(uint16_t);  // A row width
     if (k.a != k.m * an) throw std::runtime_error(k.name + ": manifest a != m * " + std::to_string(an));
     shared_ensure(k.zc_a, k.device, a_bytes);
     shared_ensure(k.zc_c, k.device, bytes);
-    k.run.set_arg(0, k.zc_a.bo);
-    k.run.set_arg(2, k.zc_c.bo);
     const uint64_t launches = (rows + k.m - 1) / k.m;
     for (uint64_t l = 0; l < launches; ++l) {
         const uint64_t begin = l * k.m;
@@ -1774,29 +1862,40 @@ static void run_rows_dev(kernel3_t &k, npu_stats_t &stats, const uint16_t *dx, u
         TRACE_SCOPE("launch");
         auto t1 = clock_type::now();
         TRACE_PUSH("ph:in");
-        if (dx2) {
+        shared_buf_t va, vc;
+        const bool bind_a = !dx2 && pool_view(dx + begin * an, a_bytes, va);
+        const bool bind_c = pool_view(dy + begin * n, bytes, vc);
+        shared_buf_t &ai = bind_a ? va : k.zc_a, &co = bind_c ? vc : k.zc_c;
+        k.run.set_arg(0, ai.bo);
+        k.run.set_arg(2, co.bo);
+        stats.chain_in += bind_a;
+        stats.chain_out += bind_c;
+        if (bind_a) {
+        } else if (dx2) {
             const uint64_t rb = n * sizeof(uint16_t);
             hip_copy_2d_async(k.zc_a.dptr, 2 * rb, dx + begin * n, rb, rb, count);
             hip_copy_2d_async(bytes_at(k.zc_a, rb), 2 * rb, dx2 + begin * n, rb, rb, count);
         } else {
-            hip_copy_async(k.zc_a.dptr, dx + begin * n, count * n * sizeof(uint16_t));
+            hip_copy_async(k.zc_a.dptr, dx + begin * an, count * an * sizeof(uint16_t));
         }
-        if (count < k.m) hip_memset_async(bytes_at(k.zc_a, count * an * sizeof(uint16_t)), 0, (k.m - count) * an * sizeof(uint16_t));
-        guard_arm_dev(k.zc_c, bytes);
+        if (!bind_a && count < k.m) {
+            hip_memset_async(bytes_at(k.zc_a, count * an * sizeof(uint16_t)), 0, (k.m - count) * an * sizeof(uint16_t));
+        }
+        guard_arm_dev(co, bytes);
         TRACE_POP();
         hip_sync();
         TRACE_PUSH("ph:sync_to");
-        k.zc_a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        ai.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         TRACE_POP();
         auto t2 = clock_type::now();
         launch_wait(k.run, k.name);
         auto t3 = clock_type::now();
         TRACE_PUSH("ph:sync_from");
-        k.zc_c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        co.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
         TRACE_POP();
-        guard_wait_dev({&k.zc_c}, bytes, 2, stats);
+        guard_wait_dev({&co}, bytes, 2, stats);
         TRACE_PUSH("ph:out");
-        hip_copy_async(dy + begin * n, k.zc_c.dptr, count * n * sizeof(uint16_t));
+        if (!bind_c) hip_copy_async(dy + begin * n, k.zc_c.dptr, count * n * sizeof(uint16_t));
         TRACE_POP();
         auto t4 = clock_type::now();
         stats.t_in += std::chrono::duration<double>(t2 - t1).count();
@@ -1830,27 +1929,44 @@ void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy,
 // Fused deepnorm residual + RMSNorm (experimental/add_rmsnorm_cc): out = rmsnorm(alpha * x + y) * weight, x = the
 // residual stream, y = the sublayer's output, bf16 in iGPU memory. Kernel "addrmsnorm_n<N>" (args XY [m, 2N], W, O);
 // alpha is compiled into the kernel (manifest alpha_bits must match).
+static kernel3_t &addrmsnorm_kernel(float alpha, uint64_t N) {
+    kernel3_t &k = get_kernel3("addrmsnorm_n" + std::to_string(N));
+    if (k.n != N || k.b != N) throw std::runtime_error("addrmsnorm shape mismatch");
+    static std::unordered_map<kernel3_t *, uint16_t> checked;
+    if (!checked.count(&k)) {
+        const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS_ADDRMSNORM");
+        if (!dir || !*dir) dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
+        const std::string json = read_file(std::string(dir) + "/" + k.name + ".json");
+        checked[&k] = (uint16_t)std::stoul(manifest_field(json, "alpha_bits"), nullptr, 0);
+    }
+    if (checked[&k] != f32_to_bf16(alpha)) {
+        throw std::runtime_error("addrmsnorm: kernel alpha (bf16 bits " + std::to_string(checked[&k]) +
+                                 ") != the model's (" + std::to_string(f32_to_bf16(alpha)) + ")");
+    }
+    return k;
+}
+
 void addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, const float *weight, uint16_t *dout,
                              uint64_t rows, uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
     TRACE_SCOPE("npu:addrmsnorm");
     try {
-        kernel3_t &k = get_kernel3("addrmsnorm_n" + std::to_string(N));
-        if (k.n != N || k.b != N) throw std::runtime_error("addrmsnorm shape mismatch");
-        static std::unordered_map<kernel3_t *, uint16_t> checked;
-        if (!checked.count(&k)) {
-            const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS_ADDRMSNORM");
-            if (!dir || !*dir) dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
-            const std::string json = read_file(std::string(dir) + "/" + k.name + ".json");
-            checked[&k] = (uint16_t)std::stoul(manifest_field(json, "alpha_bits"), nullptr, 0);
-        }
-        if (checked[&k] != f32_to_bf16(alpha)) {
-            throw std::runtime_error("addrmsnorm: kernel alpha (bf16 bits " + std::to_string(checked[&k]) +
-                                     ") != the model's (" + std::to_string(f32_to_bf16(alpha)) + ")");
-        }
-        run_rows_dev(k, op_stats("addrmsnorm"), dx, dout, rows, weight, dy);
+        run_rows_dev(addrmsnorm_kernel(alpha, N), op_stats("addrmsnorm"), dx, dout, rows, weight, dy);
     } catch (const std::exception &e) {
         OPENFISH_ERROR("addrmsnorm_npu_dev: %s", e.what());
+        exit(EXIT_FAILURE);
+    }
+}
+
+// The same with the [x | y] rows already interleaved by the caller (dxy: rows x 2N bf16, e.g. a pool tensor the
+// iGPU casts x into; L).
+void addrmsnorm_npu_dev_xy(float alpha, const uint16_t *dxy, const float *weight, uint16_t *dout, uint64_t rows, uint64_t N) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:addrmsnorm");
+    try {
+        run_rows_dev(addrmsnorm_kernel(alpha, N), op_stats("addrmsnorm"), dxy, dout, rows, weight, nullptr, true);
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("addrmsnorm_npu_dev_xy: %s", e.what());
         exit(EXIT_FAILURE);
     }
 }
@@ -1886,6 +2002,12 @@ void linear_npu_dev_bf16(const char *, const uint16_t *, uint16_t *, const float
 void linear_npu_dev_packed(const char *, const void *, void *, const float *, uint64_t, uint64_t, uint64_t) {
     zerocopy_unavailable();
 }
+void *npu_shared_alloc(uint64_t) {
+    zerocopy_unavailable();
+    return nullptr;
+}
+void npu_shared_free(void *) {}
+void addrmsnorm_npu_dev_xy(float, const uint16_t *, const float *, uint16_t *, uint64_t, uint64_t) { zerocopy_unavailable(); }
 void silu_mul_npu_dev_bf16(const uint16_t *, const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }
 void axpy_npu_dev_bf16(float, const uint16_t *, const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }
 void silu_npu_dev_bf16(const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }

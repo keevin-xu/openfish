@@ -237,6 +237,11 @@ void openfish_linear_npu_dev_bf16(const char *op, const uint16_t *in, uint16_t *
 // openfish_linear_npu_dev_bf16 refuses such kernels.
 void openfish_linear_npu_dev_packed(const char *op, const void *in, void *out, const float *weight, uint64_t n_rows,
                                     uint64_t in_dim, uint64_t out_dim);
+// Chained NPU buffers (L): iGPU memory the NPU can address directly. A zero-copy NPU op whose input or output rows lie
+// in such memory (whole launch ranges: size it to a multiple of the ops' launch rows, 65536 covers all of SUP's) reads /
+// writes them in place instead of copying through its own buffers. Freed memory is reused by later allocations.
+void *openfish_npu_shared_alloc(uint64_t bytes);
+void openfish_npu_shared_free(void *p);
 void openfish_silu_mul_npu_dev_bf16(const uint16_t *gate, const uint16_t *up, uint16_t *out, uint64_t n);
 void openfish_axpy_npu_dev_bf16(float alpha, const uint16_t *x, const uint16_t *y, uint16_t *out, uint64_t n);
 void openfish_silu_npu_dev_bf16(const uint16_t *in, uint16_t *out, uint64_t n);
@@ -245,6 +250,9 @@ void openfish_rope_npu_dev_bf16(const uint16_t *in, const float *lut, uint16_t *
 // fused deepnorm residual + RMSNorm: out = rmsnorm(alpha * x + y) * weight (x = residual stream, y = sublayer output)
 void openfish_addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *x, const uint16_t *y, const float *weight, uint16_t *out,
                                       uint64_t n_rows, uint64_t dim);
+// the same with x and y already interleaved as [x | y] rows (xy: n_rows x 2 * dim bf16)
+void openfish_addrmsnorm_npu_dev_xy(float alpha, const uint16_t *xy, const float *weight, uint16_t *out, uint64_t n_rows,
+                                    uint64_t dim);
 // normed, q (roped), k (roped), v: [n_rows, dim] each
 void openfish_rms_qkv_rope_npu_dev_bf16(const uint16_t *in, const float *norm_weight, const float *wqkv_weight,
                                         const float *lut, uint16_t *normed, uint16_t *q, uint16_t *k, uint16_t *v,

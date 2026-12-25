@@ -57,6 +57,10 @@ void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, con
 // the same for a GEMM with packed bfp16 activations (npu_gemm_packed != 0): dx / dout are bf16 rows or packed bytes
 void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const float *weight, uint64_t rows, uint64_t K,
                            uint64_t N);
+// L: NPU-visible iGPU memory for tensors handed from one NPU op to the next; zero-copy ops bind such inputs / outputs
+// in place (whole launch ranges, so size them to a multiple of the ops' launch rows)
+void *npu_shared_alloc(uint64_t bytes);
+void npu_shared_free(void *p);
 // gate, up, out: total bf16 elements each (rows of [y | gate] already split on the iGPU)
 void silu_mul_npu_dev_bf16(const uint16_t *dgate, const uint16_t *dup, uint16_t *dout, uint64_t total);
 void axpy_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, uint16_t *dout, uint64_t n);
@@ -66,6 +70,8 @@ void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint6
 // out = rmsnorm(alpha * x + y) * weight (x = residual stream, y = sublayer output), [rows, N] bf16 each
 void addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, const float *weight, uint16_t *dout,
                              uint64_t rows, uint64_t N);
+// the same with x and y already interleaved as [x | y] rows (dxy: rows x 2N)
+void addrmsnorm_npu_dev_xy(float alpha, const uint16_t *dxy, const float *weight, uint16_t *dout, uint64_t rows, uint64_t N);
 void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const float *wqkv, const float *lut, uint16_t *dnormed,
                                uint16_t *dq, uint16_t *dk, uint16_t *dv, uint64_t rows, uint64_t T);
 
