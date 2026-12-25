@@ -41,3 +41,13 @@ fc2 in shrink to 56% (~0.31 + 0.56 -> ~0.48 s). About 0.9-1.0 s.
 - TxModel GatedMLP (HAVE_NPU): when fc1 is fused (silu) and writes packed tiles, fc2 reads them, zero-copy, no fc2
   bias: fc1's output is a uint8 tensor [rows, 2304] passed straight to fc2.
 - Artifacts: `build_artifact.py` here, `--epilogue silu_mul_bfp16` (fc1) and `--a-bfp16` (fc2).
+
+## slorado (2026-12-25, R58; not promoted)
+Experiment binaries `~/p0/bin/exp-pa/` (slorado ecb2876, rocm-npu 43181bb8), artifacts `~/p0/exp/gemm_bfp16w_pa/artifacts/`
+fc1 (gemm_bfp16w_silu_ares_pack, b0fe6c3c) and fc2 (gemm_bfp16w_abfp16, ea1908e2); default settings +
+OPENFISH_NPU_GEMM_ARTIFACTS_FC1 / _FC2, 50 reads, unprofiled (`2026-12-25_052042_exp-pa_50`):
+- basecalls **50/50 identical** to R56; inference 18.59 s (R56 check 20.00 cold iGPU, R55 warm 18.67), wall 20.57 s.
+- **ff 5.51 -> 4.71 s** (R55 5.39): fc1 kernel 2.686 -> 2.510, fc2 kernel 1.124 -> 0.788, fc1 host out 0.311 -> 0.222,
+  fc2 host in 0.558 -> 0.416.
+- Other stages noisier than usual this run (addrmsnorm kernel 1.098 vs 0.92-0.98, crf host in 0.305 vs 0.13; iGPU at
+  19 W at the start), so the total moves less than ff. Peak RAM 1.80 GB.

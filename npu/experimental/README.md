@@ -129,6 +129,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **promoted 12-24 (R52)**: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); kernel 1.24x vs wqkv + rope; slorado 22.7 -> 21.6 s, basecalls identical |
 | gemm_bfp16w_ares | G: A rows resident in L2 across column blocks (up to 6 per segment) | **promoted 12-25 (R54)**: bit-identical, fc1 1.18x / wqkv 1.24x / crf 1.33x / upsample 1.19x; slorado 21.57 -> 20.68 s |
 | add_rmsnorm_cc | H + B: fused residual + rmsnorm, hand-written microkernel, integrated (op `addrmsnorm`) | **promoted 12-25 (R56)**: bit-identical, kernel 2.0x vs axpy + rmsnorm; slorado 20.68 -> 18.67 s (R55), basecalls identical |
+| gemm_bfp16w_pa | I (part 1): fc1's epilogue writes fc2's packed bfp16 A tiles; fc2 reads them (A / B in block pairs) | **works 12-25 (R58)**: fc2 output bit-identical; fc1 1.09x, fc2 1.47x; slorado ff 5.51 -> 4.71 s, basecalls identical; not promoted |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -369,3 +370,17 @@ identical** to R54; inference **20.00 s**, wall 22.24 s; norm1 1.07, norm2 1.00 
 0.84 vs ~0.40 s, conv host in 0.98 vs 0.78 s): the iGPU started cold (9 W at the start vs 28 W in R55's back-to-back
 re-run), and a root `nessus-agent` scan was running (~33% CPU). Compare stage kernels, not only the total.
 Rollback: remove `addrmsnorm` from OPENFISH_NPU_OPS (the R54 path runs again with the same binary).
+
+## I, part 1 — fc1 -> fc2 with packed bfp16 activations — 2026-12-25 (R58, not promoted)
+
+`experimental/gemm_bfp16w_pa`: fc1's silu drain applies fc2's own bf16 -> bfp16 conversion and writes fc2's L1 A tile
+order (the memtile assembles 4 cores' pieces into one 9 KB tile); fc2 pops A blocks instead of converting. fc2's output
+is bit-identical to today's chain. A first fc2 loop on four block streams spilled AIE2P's two stream registers (0.74x);
+with A row-block pairs and B column-block pairs (one stream each) fc2 is 1.47x, fc1 1.09x (7.85 / 18.75 -> 5.33 / 17.26
+ms per launch). Integrated: nn_npu manifest flags pack_out / a_bfp16 / b_pairs (byte rows, pair-order weights,
+openfish_npu_gemm_packed), TxModel GatedMLP hook (HAVE_NPU). slorado (`2026-12-25_052042_exp-pa_50`): basecalls
+**50/50 identical**, ff 5.51 -> 4.71 s. Details: `gemm_bfp16w_pa/NOTES.md`. Part 2 of I (the fused norm writing
+bfp16 for wqkv / fc1) not started.
+Promotion would be: the two kernel options into `kernels/gemm_bfp16w` (build_artifact.py + build_artifacts.sh), new
+artifact folders for fc1 / fc2, default.env _FC1 / _FC2, and the default binaries rebuilt (they predate the nn_npu /
+TxModel changes).
