@@ -28,3 +28,25 @@ traffic.
   silu); the resident module has A [8, 64, 512] loaded once outside a 16-trip scf.for carrying B and C.
 
 ## Results
+2026-12-25 (server, `~/p0/exp/gemm_bfp16w_ares/check/`), random seeded inputs, M per slorado launch, tuned tiles
+64/64/64 (default tk2 256, ares tk2 = K), herd 8x4. All passing rows bit-identical to the default kernel.
+
+| case | blocks / segment (grid N) | default ms | ares ms | speedup |
+|---|---|---|---|---|
+| plain 512x4096 (crf) | 4 (4) | 21.46 | 16.11 | **1.33x** |
+| silu 512x4096 (fc1) | 4 (4) | 21.99 | 18.60 | **1.18x** |
+| plain 512x1536 (wqkv shape, no rope) | 6 (1) | 7.64 | 5.85 | **1.31x** |
+| plain 512x1536 | 3 (2) | 7.85 | 6.87 | 1.14x |
+| plain 512x2048 (repro) | 4 (1) | 11.49 | 8.86 | 1.30x |
+| plain 512x1024 (upsample) | 4 (1) | 5.04 | 4.25 | 1.19x |
+| plain 512x512, M 65,536 (out_proj) | 2 (1) | 5.12 | 5.38 | 0.95x |
+| 512x4096 / 512x2048 | 16 or 8 | | ERT timeout | |
+
+- Compiler limit (installed mlir-air 6746658f): 8+ column trips per segment hang. At 16 trips the A slab's memtile lock is
+  sized for one trip (init 8 instead of 128; at 6 trips the loop is unrolled and the lock is 48). At 8 trips the lock is
+  right (64) and it still hangs, and compiles 6x slower (74 vs 12 s), so a different lowering. Not chased further:
+  2-6 trips work, hence the check's cap 6.
+- Today's default plain 512x4096 is 21.5 ms, not the sweep's 30.5 ms (pre-vconv), so "silu halves C and is 30% faster"
+  no longer holds; the resident-A result is the evidence for DDR traffic.
+- Not yet tested: rope_a (wqkv's real kernel, K' 640) and silu with more blocks; projected slorado kernel saving
+  ~0.8-0.9 s (fc1 -0.48, wqkv ~-0.28 if rope_a matches plain, crf -0.08; out_proj stays default).
