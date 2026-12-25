@@ -122,6 +122,53 @@ static void f32_to_bf16_mn_impl(const float *__restrict src,
   }
 }
 
+#ifdef OPENFISH_A_BFP16
+// openfish (I, R58; from experimental/gemm_bfp16w_pa): A arrives packed (bfp16ebs8 blocks [m_b][k_b], 72 bytes each, written by
+// fc1's f32_silu_mul_to_bfp16_mn with this kernel's own conversion), so the K loop pops A blocks instead of converting
+// bf16 ones. The mmuls and their order are matmul_vectorized_2x2_bfp16_bf16_f32's.
+// Both operands in pair order so the K loop runs on two block streams (AIE2P has two stream-state registers; four
+// streams spill them every step): A [z / 2][k_b][z % 2], B [j / 2][k_b][j % 2] (the host packs B this way for this
+// kernel: manifest b_layout "pairs").
+template <unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
+static void matmul_vectorized_2x2_bfp16_bfp16_f32(const bfp16ebs8 *__restrict pA, const bfp16ebs8 *__restrict pB,
+                                                  float *__restrict pC) {
+  const unsigned sizeB = s * t;
+  const unsigned sizeC = r * t;
+  for (unsigned j = 0; j < colB; j += 2) {
+    float *__restrict pC1 = pC + (j * rowA) * sizeC;
+    float *__restrict pC2 = pC + ((j + 1) * rowA) * sizeC;
+    for (unsigned z = 0; z < rowA; z += 2) {
+      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pAs(pA);
+      pAs.seek(z * colA);  // pair z / 2 starts at block (z / 2) * colA * 2
+      aie::block_vector_input_buffer_stream<bfp16ebs8, 64> pBs(pB);
+      pBs.seek(j * colA);
+      aie::accum<accfloat, sizeC> accC00(aie::load_v<sizeC>(pC1));
+      aie::accum<accfloat, sizeC> accC10(aie::load_v<sizeC>(pC1 + sizeC));
+      aie::accum<accfloat, sizeC> accC01(aie::load_v<sizeC>(pC2));
+      aie::accum<accfloat, sizeC> accC11(aie::load_v<sizeC>(pC2 + sizeC));
+      KTRACE_BEGIN(MM_KLOOP);
+      for (unsigned i = 0; i < colA; ++i) {
+        aie::block_vector<bfp16ebs8, 64> A0 = pAs.pop();
+        aie::block_vector<bfp16ebs8, 64> A1 = pAs.pop();
+        aie::block_vector<bfp16ebs8, sizeB> B0 = pBs.pop();
+        aie::block_vector<bfp16ebs8, sizeB> B1 = pBs.pop();
+        accC00 = mac_8x8_8x8T(A0, B0, accC00);
+        accC01 = mac_8x8_8x8T(A0, B1, accC01);
+        accC10 = mac_8x8_8x8T(A1, B0, accC10);
+        accC11 = mac_8x8_8x8T(A1, B1, accC11);
+      }
+      KTRACE_END(MM_KLOOP);
+      aie::store_v(pC1, accC00.template to_vector<float>());
+      aie::store_v(pC1 + sizeC, accC10.template to_vector<float>());
+      pC1 += 2 * sizeC;
+      aie::store_v(pC2, accC01.template to_vector<float>());
+      aie::store_v(pC2 + sizeC, accC11.template to_vector<float>());
+      pC2 += 2 * sizeC;
+    }
+  }
+}
+#endif // OPENFISH_A_BFP16 (template)
+
 extern "C" {
 
 void matmul_bf16_x_bfp16_packed_f32(bfloat16 *pA, uint8_t *pB_bytes,
@@ -145,6 +192,17 @@ void zero_vectorized_f32_mn(float *pC) {
   KTRACE_END(ZERO);
 }
 
+#ifdef OPENFISH_A_BFP16
+void matmul_bfp16_x_bfp16_packed_f32(uint8_t *pA_bytes, uint8_t *pB_bytes, float *pC) {
+  constexpr int r = 8, s = 8, t = 8;
+  constexpr int m = DIM_M, k = DIM_K, n = DIM_N;
+  KTRACE_BEGIN(MATMUL);
+  ::aie::set_rounding(round_mode);
+  matmul_vectorized_2x2_bfp16_bfp16_f32<m / r, k / s, n / t, r, s, t>(reinterpret_cast<const bfp16ebs8 *>(pA_bytes),
+                                                                      reinterpret_cast<const bfp16ebs8 *>(pB_bytes), pC);
+  KTRACE_END(MATMUL);
+}
+#endif // OPENFISH_A_BFP16
 #ifdef OPENFISH_EPILOGUE_SILU_MUL
 // openfish: fc1 + silu_mul epilogue (from experimental/gemm_bfp16w_silu, promoted 2026-12-24). Compiled only with
 // -DOPENFISH_EPILOGUE_SILU_MUL (build_artifact.py --epilogue silu_mul), so the plain kernel's object is unchanged. The host interleaves fc1's weight rows so that each
@@ -193,6 +251,66 @@ void f32_silu_mul_to_bf16_mn(float *src, bfloat16 *dst) {
   }
   KTRACE_END(OUT_CONVERT);
 }
+#ifdef OPENFISH_OUT_BFP16
+// openfish (I, R58; from experimental/gemm_bfp16w_pa): fc1's silu output packed as fc2's bfp16ebs8 A tiles. The bf16 values are
+// f32_silu_mul_to_bf16_mn's (same steps); then each 8x8 block [r][t] (rows x output columns) goes through fc2's own A
+// conversion (accfloat(block).to_vector<bfp16ebs8>() under conv_even: one shared exponent per row of 8 columns) and is
+// written as dst = [m_b / 2][n_b (DIM_N/2/8)][m_b % 2][72 bytes], the order of fc2's paired L1 A tile
+// [m_b / 2][k_b][2] once the memtile places this core's 4 column blocks at k_b = ty * 4 + n_b.
+void f32_silu_mul_to_bfp16_mn(float *src, uint8_t *dst) {
+  KTRACE_BEGIN(OUT_CONVERT);
+  constexpr unsigned VW = 16;
+  constexpr unsigned HALF = DIM_M * DIM_N / 2, MB = DIM_M / 8, NBH = DIM_N / 2 / 8;
+  static_assert((DIM_N / 2) % 8 == 0 && HALF % VW == 0, "DIM_N/2 must be whole 8-column blocks");
+  // 1. y -> bf16 in place over the y half of src, gate -> bf16 in place over the gate half (writes land behind reads)
+  ::aie::set_rounding(round_mode);
+  bfloat16 *__restrict yb = reinterpret_cast<bfloat16 *>(src);
+  bfloat16 *__restrict gb = reinterpret_cast<bfloat16 *>(src + HALF);
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::accum<accfloat, VW> a;
+    a.from_vector(aie::load_v<VW>(src + i));
+    aie::store_v(yb + i, a.template to_vector<bfloat16>());
+  }
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::accum<accfloat, VW> a;
+    a.from_vector(aie::load_v<VW>(src + HALF + i));
+    aie::store_v(gb + i, a.template to_vector<bfloat16>());
+  }
+  // 2. silu_and_mul_bf16, as f32_silu_mul_to_bf16_mn, in place into yb
+  ::aie::set_rounding(SILU_ROUNDING);
+  aie::vector<bfloat16, VW> half_vec = aie::broadcast<bfloat16, VW>((bfloat16)0.5f);
+  aie::vector<bfloat16, VW> one_vec = aie::broadcast<bfloat16, VW>((bfloat16)1.0f);
+  for (unsigned i = 0; i < HALF; i += VW) {
+    aie::vector<bfloat16, VW> g = aie::load_v<VW>(gb + i);
+    aie::vector<bfloat16, VW> u = aie::load_v<VW>(yb + i);
+    aie::vector<bfloat16, VW> g_half = aie::mul(g, half_vec);
+    aie::accum<accfloat, VW> tanh_in;
+    tanh_in.from_vector(g_half);
+    aie::vector<bfloat16, VW> tanh_val = aie::tanh<bfloat16>(tanh_in.to_vector<float>());
+    aie::vector<bfloat16, VW> one_plus_tanh = aie::add(one_vec, tanh_val);
+    aie::vector<bfloat16, VW> sigmoid = aie::mul(half_vec, one_plus_tanh);
+    aie::vector<bfloat16, VW> silu = aie::mul(g, sigmoid);
+    aie::vector<bfloat16, VW> result = aie::mul(silu, u);
+    aie::store_v(yb + i, result);
+  }
+  // 3. fc2's A conversion, blocks re-ordered [m-block pair][n_b][2] (the packed fc2 kernel reads rows z, z + 1 of a
+  // K step from one stream). yb's block (n_b, m_b) sits at (n_b * MB + m_b) * 64.
+  ::aie::set_rounding(round_mode);
+  aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(reinterpret_cast<bfp16ebs8 *>(dst));
+  for (unsigned mp = 0; mp < MB / 2; ++mp) {
+    for (unsigned nb = 0; nb < NBH; ++nb) {
+     for (unsigned h = 0; h < 2; ++h) {
+      const unsigned mb = 2 * mp + h;
+      aie::vector<bfloat16, 64> v = aie::load_v<64>(yb + (nb * MB + mb) * 64);
+      aie::accum<accfloat, 64> a;
+      a = v;  // as fc2's `accA0 = A0`
+      out.push(a.template to_vector<bfp16ebs8>());
+     }
+    }
+  }
+  KTRACE_END(OUT_CONVERT);
+}
+#endif // OPENFISH_OUT_BFP16
 #endif // OPENFISH_EPILOGUE_SILU_MUL
 
 #ifdef OPENFISH_EPILOGUE_ROPE_A

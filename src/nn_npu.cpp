@@ -1468,7 +1468,7 @@ void guard_wait_dev(std::initializer_list<shared_buf_t *> bufs, uint64_t bytes, 
 // out[rows, N] = x[rows, K] @ weight[N, K].T with x (bf16) and out (Out) in iGPU memory.
 template <typename Out>
 static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const float *weight, uint64_t rows, uint64_t K,
-                            uint64_t N) {
+                            uint64_t N, bool packed_io = false) {
     std::lock_guard<std::mutex> guard(g_mutex);
     TRACE_SCOPE(npu_trace_name(op));
     try {
@@ -1487,6 +1487,14 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         // bytes per row: A (bf16, or packed bfp16 tiles), C (Out, or packed bfp16 tiles for the next GEMM)
         const uint64_t a_row = g.a_bfp16 ? K * 9 / 8 : KA * sizeof(uint16_t);
         const uint64_t c_row = g.pack_out ? g.out_n * 9 / 8 : g.out_n * sizeof(Out);
+        // packed kernels only through linear_npu_dev_packed (the caller's buffers hold packed bytes), never as plain bf16
+        if ((g.a_bfp16 || g.pack_out) != packed_io) {
+            throw std::runtime_error(packed_io ? "linear_npu_dev_packed: this GEMM's kernel has no packed bfp16 input/output"
+                                               : "this GEMM's kernel reads or writes packed bfp16 activations (manifest "
+                                                 "pack_out / a_bfp16): it runs only as the fc1 -> fc2 pair (both kernels "
+                                                 "packed, fc2 enabled, zero-copy); point OPENFISH_NPU_GEMM_ARTIFACTS_<OP> "
+                                                 "at a plain kernel otherwise");
+        }
         if ((g.a_bfp16 || g.pack_out) && (f32 || ropea || !g.tile_m || g.m % g.tile_m || rows % g.tile_m)) {
             throw std::runtime_error("packed activations: bf16 out, no rope, rows a multiple of tile_m");
         }
@@ -1636,6 +1644,10 @@ void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, co
 void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, const float *w, uint64_t rows, uint64_t K,
                          uint64_t N) {
     linear_dev_impl(op, dx, dout, w, rows, K, N);
+}
+void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const float *w, uint64_t rows, uint64_t K,
+                           uint64_t N) {
+    linear_dev_impl(op, static_cast<const uint16_t *>(dx), static_cast<uint16_t *>(dout), w, rows, K, N, true);
 }
 
 // silu_mul: kernel args (gate, up, out)
@@ -1869,6 +1881,9 @@ void linear_npu_dev_bf16_f32(const char *, const uint16_t *, float *, const floa
     zerocopy_unavailable();
 }
 void linear_npu_dev_bf16(const char *, const uint16_t *, uint16_t *, const float *, uint64_t, uint64_t, uint64_t) {
+    zerocopy_unavailable();
+}
+void linear_npu_dev_packed(const char *, const void *, void *, const float *, uint64_t, uint64_t, uint64_t) {
     zerocopy_unavailable();
 }
 void silu_mul_npu_dev_bf16(const uint16_t *, const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }

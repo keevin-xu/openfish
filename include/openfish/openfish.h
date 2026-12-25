@@ -226,13 +226,17 @@ uint64_t openfish_npu_gemm_out_n(const char *op, uint64_t in_dim, uint64_t out_d
 uint64_t openfish_npu_gemm_rope_rows(const char *op, uint64_t in_dim, uint64_t out_dim);
 // Packed activations between NPU GEMMs: bit 1 = op's GEMM writes bfp16 A tiles for the next GEMM ((out_dim' * 9 / 8)
 // bytes per row, out_dim' = openfish_npu_gemm_out_n), bit 2 = it reads them (in_dim * 9 / 8 bytes per row). The
-// zero-copy openfish_linear_npu_dev_bf16 then takes / returns those bytes in place of bf16 rows.
+// zero-copy openfish_linear_npu_dev_packed then takes / returns those bytes in place of bf16 rows.
 int openfish_npu_gemm_packed(const char *op, uint64_t in_dim, uint64_t out_dim);
 void openfish_npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void openfish_linear_npu_dev_bf16_f32(const char *op, const uint16_t *in, float *out, const float *weight, uint64_t n_rows,
                                       uint64_t in_dim, uint64_t out_dim);
 void openfish_linear_npu_dev_bf16(const char *op, const uint16_t *in, uint16_t *out, const float *weight, uint64_t n_rows,
                                   uint64_t in_dim, uint64_t out_dim);
+// a GEMM whose kernel is packed (openfish_npu_gemm_packed != 0): in / out are its bf16 rows or packed bfp16 bytes.
+// openfish_linear_npu_dev_bf16 refuses such kernels.
+void openfish_linear_npu_dev_packed(const char *op, const void *in, void *out, const float *weight, uint64_t n_rows,
+                                    uint64_t in_dim, uint64_t out_dim);
 void openfish_silu_mul_npu_dev_bf16(const uint16_t *gate, const uint16_t *up, uint16_t *out, uint64_t n);
 void openfish_axpy_npu_dev_bf16(float alpha, const uint16_t *x, const uint16_t *y, uint16_t *out, uint64_t n);
 void openfish_silu_npu_dev_bf16(const uint16_t *in, uint16_t *out, uint64_t n);

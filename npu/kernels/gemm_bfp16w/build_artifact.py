@@ -15,6 +15,10 @@ q / k rotated + v; nn_npu builds A' and B', TxModel skips rotary_emb. File gemm_
 --a-resident (promoted 2026-12-25 from experimental/gemm_bfp16w_ares): A rows stay in L2 while the segment sweeps up to
 --n-per-seg column blocks (tile_k_l2 = K); same args and layouts, bit-identical output. File gemm_bfp16w*_ares_*.elf,
 manifest a_resident / n_per_seg.
+--epilogue silu_mul_bfp16 / --a-bfp16 (I part 1, promoted 2026-12-25 from experimental/gemm_bfp16w_pa): fc1's silu drain
+writes fc2's packed bfp16 A tiles (fc2's own in-kernel conversion; manifest pack_out / out_layout, file *_pack_*) and fc2
+pops them instead of converting (B in column-block pairs; manifest a_bfp16 / b_pairs / in_layout, file *_abfp16_*);
+bit-identical to silu_mul -> plain fc2. nn_npu moves packed rows as bytes; TxModel uses the pair only when both kernels have it.
 """
 import argparse
 import hashlib
@@ -37,7 +41,8 @@ ap.add_argument("--tile-m", type=int, default=64)
 ap.add_argument("--tile-n", type=int, default=64)
 ap.add_argument("--tile-k-l1", type=int, default=128)
 ap.add_argument("--tile-k-l2", type=int, default=None, help="default K")
-ap.add_argument("--epilogue", choices=["none", "silu_mul", "rope_a"], default="none")
+ap.add_argument("--epilogue", choices=["none", "silu_mul", "rope_a", "silu_mul_bfp16"], default="none")
+ap.add_argument("--a-bfp16", action="store_true", help="A is packed bfp16 tiles (from a silu_mul_bfp16 producer)")
 ap.add_argument("--lut-rows", type=int, default=1024, help="rope_a: rows of the rope table (SUP T); launches T-aligned")
 ap.add_argument("--rope-cols", type=int, default=1024, help="rope_a: leading output columns rotated (q, k)")
 ap.add_argument("--a-resident", action="store_true",
@@ -53,7 +58,8 @@ M, K, N = args.m, args.k, args.n
 assert K <= 2048, "tile_k_l2 = K is only exercised upstream up to K = 2048"
 
 default_tiles = (TILE["tile_m"], TILE["tile_n"], TILE["tile_k_l1"], TILE["tile_k_l2"]) == (64, 64, 128, K)
-silu = args.epilogue == "silu_mul"
+silu = args.epilogue in ("silu_mul", "silu_mul_bfp16")
+pack = args.epilogue == "silu_mul_bfp16"
 ropea = args.epilogue == "rope_a"
 # rope_a: the kernel's K is K + 2 * tile_k_l1 (A' = [x | table row | zeros]); the manifest keeps the real K (nn_npu looks
 # kernels up by the op's shape) and records k_ext
@@ -73,11 +79,14 @@ if ropea:
     assert M % args.lut_rows == 0
 build = KDIR / ((f"build_m{M}_k{K}_n{N}" if default_tiles else
                  f"build_m{M}_k{K}_n{N}_tm{TILE['tile_m']}_tn{TILE['tile_n']}_k1{TILE['tile_k_l1']}_k2{TILE['tile_k_l2']}")
-                + ("_silu" if silu else "_ropea" if ropea else "") + (f"_ares{NPS}" if NPS else ""))
+                + ("_silu" if silu else "_ropea" if ropea else "") + (f"_ares{NPS}" if NPS else "")
+                + ("_pack" if pack else "") + ("_abfp16" if args.a_bfp16 else ""))
 subprocess.run(["make", "-s", "-C", str(KDIR), "compile-kernel", f"BUILD_DIR={build.name}",
                 f"TILE_M={TILE['tile_m']}", f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}"]
-               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_SILU_MUL"] if silu else [])
-               + (["KERNEL_DEFS=-DOPENFISH_EPILOGUE_ROPE_A"] if ropea else []), check=True)
+               + ["KERNEL_DEFS=" + " ".join((["-DOPENFISH_EPILOGUE_SILU_MUL"] if silu else [])
+                                            + (["-DOPENFISH_OUT_BFP16"] if pack else [])
+                                            + (["-DOPENFISH_EPILOGUE_ROPE_A"] if ropea else [])
+                                            + (["-DOPENFISH_A_BFP16"] if args.a_bfp16 else []))], check=True)
 os.chdir(build)
 
 from air.backend.xrt import XRTBackend  # noqa: E402
@@ -85,14 +94,16 @@ import matmul_bf16_x_bfp16 as mm  # noqa: E402
 
 module = mm.build_module(M, K_EXT, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
                          TILE["herd_m"], TILE["herd_n"], epilogue=None if args.epilogue == "none" else args.epilogue,
-                         **({"a_resident": True, "n_per_seg": NPS} if NPS else {}))
+                         **({"a_resident": True, "n_per_seg": NPS} if NPS else {}),
+                         **({"a_bfp16": True} if args.a_bfp16 else {}))
 backend = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                      instance_name="matmul_bf16_x_bfp16")
 artifact = backend.compile(module)
 
 out = Path(args.out_dir)
 out.mkdir(parents=True, exist_ok=True)
-name = f"gemm_bfp16w{'_silu' if silu else '_ropea' if ropea else ''}{'_ares' if NPS else ''}_m{M}_k{K}_n{N}.elf"
+name = (f"gemm_bfp16w{'_silu' if silu else '_ropea' if ropea else ''}{'_ares' if NPS else ''}{'_pack' if pack else ''}"
+        f"{'_abfp16' if args.a_bfp16 else ''}_m{M}_k{K}_n{N}.elf")
 shutil.copyfile(artifact.output_binary, out / name)
 manifest = {
     "kernel": "gemm_bf16_x_bfp16", "method": "bfp16w", "mmul": "bfp16ebs8-weights", "file": name, "format": "elf",
@@ -100,6 +111,11 @@ manifest = {
     "tile_bytes": mm.bfp_tile_bytes(TILE["tile_n"], TILE["tile_k_l1"]),
     "herd": f"{TILE['herd_m']}x{TILE['herd_n']}",
     **({"a_resident": True, "n_per_seg": NPS} if NPS else {}),
+    **({"pack_out": True, "out_layout": "bfp16 A tiles of the next GEMM: [m / tile_m, out_n / (herd_n * tile_n / 2), "
+        "tile_m / 16, herd_n, row-block pairs]; tile_k_l1 of the consumer = herd_n * tile_n / 2"} if pack else {}),
+    **({"a_bfp16": True, "b_pairs": True,
+        "in_layout": "bfp16 A tiles [m / tile_m, k / tile_k_l1, row-block pairs]; B blocks in column-block pairs"}
+       if args.a_bfp16 else {}),
     "args": "A_bf16,B_bfp16ebs8_packed,C_bf16" + (" (N/2 columns)" if silu else ""),
     **({"epilogue": "silu_mul", "out_n": N // 2, "weight_rows": f"interleaved [y | gate] per {TILE['tile_n'] // 2}"}
        if silu else {}),

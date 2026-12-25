@@ -211,6 +211,7 @@ def build_module(
     epilogue=None,
     a_resident=False,
     n_per_seg=None,
+    a_bfp16=False,
 ):
     """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
 
@@ -233,7 +234,12 @@ def build_module(
     assert tile_m % (2 * r) == 0
     assert tile_n % (2 * t) == 0
     assert tile_k_l1 % s == 0
-    assert epilogue in (None, "silu_mul", "rope_a")
+    assert epilogue in (None, "silu_mul", "rope_a", "silu_mul_bfp16")
+    # openfish (I, R58; from experimental/gemm_bfp16w_pa): epilogue "silu_mul_bfp16" = silu_mul with C written as packed bfp16ebs8
+    # tiles in the A layout of the next GEMM (fc2, tile_k_l1 = l2_n / 2): C [m / tile_m, (n / 2) / (l2_n / 2),
+    # tile_m / 8, herd_n, (tile_n / 16) * 72] bytes. a_bfp16=True: A is such packed tiles, [m / tile_m, k / tile_k_l1,
+    # tile_m * tile_k_l1 * 9 / 8] bytes (the layout B already has), and the microkernel pops A blocks (no conversion).
+    pack_out = epilogue == "silu_mul_bfp16"
     # openfish: epilogue="rope_a" (wqkv + rope, promoted 2026-12-24 from experimental/gemm_bfp16w_ropea): k is
     # K + 2 * tile_k_l1 (A' = [x | rope table row | zeros], B' = weights + two zero K chunks whose bfp16 exponent bytes
     # mark the step: 1 rotate, 2 plain, 3 skip; built by the host, see mm_bf16_x_bfp16.cc). The marked K step copies
@@ -241,7 +247,7 @@ def build_module(
     rope = epilogue == "rope_a"
     if rope:
         assert tile_n == tile_k_l1, "rope_a: the table tile (tile_m x tile_k_l1) must match the output tile (one head)"
-    half = 2 if epilogue == "silu_mul" else 1  # output columns per accumulator column
+    half = 2 if epilogue in ("silu_mul", "silu_mul_bfp16") else 1  # output columns per accumulator column
     if a_resident:
         assert tile_k_l2 == k, "a_resident: tile_k_l2 must be k (A [l2_m, k] stays in L2)"
         if n_per_seg is None:
@@ -259,19 +265,32 @@ def build_module(
     # The output block one segment covers: herd_m x herd_n L1 tiles.
     l2_m, l2_n = tile_m * herd_m, tile_n * herd_n
 
-    A = air.tensor([m, k], bf16)
+    tile_a_bytes = bfp_tile_bytes(tile_m, tile_k_l1)
+    MB, NBH = tile_m // r, tile_n // half // t  # pack_out: 8x8 blocks per core tile (rows, output columns)
+    MP = MB // 2  # pack_out: blocks in row pairs [m_b / 2][n_b][m_b % 2] (the packed fc2 kernel's A order)
+    blk_bytes = 2 * NBH * BFP16_BYTES_PER_BLOCK * 8  # one core's column blocks of one row-block pair
+    if a_bfp16:
+        assert not a_resident and not rope, "a_bfp16: the plain (non-resident) design only"
+        A = air.tensor([m // tile_m, K_div, tile_a_bytes], i8)
+    else:
+        A = air.tensor([m, k], bf16)
     # bfp16ebs8 has no MLIR element type, so B is bytes on this side of the
     # call: one contiguous run per (n_outer, k_outer) tile, unpacked inside
     # mm_bf16_x_bfp16.cc as aie::block_vector<bfp16ebs8>.
     B = air.tensor([N_div, K_div, tile_bytes], i8)
-    C = air.tensor([m, n // half], bf16)
+    if pack_out:
+        C = air.tensor([m // tile_m, (n // half) // (l2_n // half), MP, herd_n, blk_bytes], i8)
+    else:
+        C = air.tensor([m, n // half], bf16)
 
     zero_acc = air.extern("zero_vectorized_f32_mn", link_with=KERNEL_OBJ_NAME)
     matmul = air.extern(
-        "matmul_bf16_x_bfp16_lut_f32" if rope else "matmul_bf16_x_bfp16_packed_f32", link_with=KERNEL_OBJ_NAME
+        "matmul_bf16_x_bfp16_lut_f32" if rope else "matmul_bfp16_x_bfp16_packed_f32" if a_bfp16
+        else "matmul_bf16_x_bfp16_packed_f32", link_with=KERNEL_OBJ_NAME
     )
     to_bf16 = air.extern(
-        "f32_rope_to_bf16_mn" if rope else "f32_silu_mul_to_bf16_mn" if half == 2 else "f32_to_bf16_mn",
+        "f32_rope_to_bf16_mn" if rope else "f32_silu_mul_to_bfp16_mn" if pack_out
+        else "f32_silu_mul_to_bf16_mn" if half == 2 else "f32_to_bf16_mn",
         link_with=KERNEL_OBJ_NAME,
     )
 
@@ -286,15 +305,21 @@ def build_module(
 
                 @seg.body
                 def _():
-                    l2_a = air.alloc(
-                        [herd_m, tile_m, tile_k_l2], bf16, scope=seg.private()
-                    )
+                    if a_bfp16:
+                        l2_a = air.alloc([herd_m, k_per_l2, tile_a_bytes], i8, scope=seg.private())
+                    else:
+                        l2_a = air.alloc(
+                            [herd_m, tile_m, tile_k_l2], bf16, scope=seg.private()
+                        )
                     l2_b = air.alloc(
                         [herd_n, k_per_l2, tile_bytes], i8, scope=seg.private()
                     )
-                    l2_c = air.alloc(
-                        [herd_m, herd_n, tile_m, tile_n // half], bf16, scope=seg.private()
-                    )
+                    if pack_out:
+                        l2_c = air.alloc([herd_m, 1, MP, herd_n, blk_bytes], i8, scope=seg.private())
+                    else:
+                        l2_c = air.alloc(
+                            [herd_m, herd_n, tile_m, tile_n // half], bf16, scope=seg.private()
+                        )
                     # One slab per core, with the segment's lifetime: the K loop
                     # below is at segment scope, so the herd is entered once per
                     # trip and a herd-body buffer would not survive it.
@@ -303,11 +328,14 @@ def build_module(
                         f32,
                         scope=seg.shared(),
                     )
-                    drain = air.alloc(
-                        [herd_m, herd_n, tile_n // half // t, tile_m // r, r, t],
-                        bf16,
-                        scope=seg.shared(),
-                    )
+                    if pack_out:
+                        drain = air.alloc([herd_m, herd_n, MP, 1, blk_bytes], i8, scope=seg.shared())
+                    else:
+                        drain = air.alloc(
+                            [herd_m, herd_n, tile_n // half // t, tile_m // r, r, t],
+                            bf16,
+                            scope=seg.shared(),
+                        )
 
                     if rope:
                         lut = air.alloc([herd_m, herd_n, tile_m * tile_k_l1], bf16, scope=seg.shared())
@@ -335,13 +363,19 @@ def build_module(
 
                             @h.body
                             def _(tx, ty):
-                                l1_a = air.alloc(
-                                    [1, 1, tile_m // r, tile_k_l1 // s, r, s],
-                                    bf16,
-                                    scope=h.private(),
-                                )
+                                if a_bfp16:
+                                    l1_a = air.alloc([tile_a_bytes], i8, scope=h.private())
+                                else:
+                                    l1_a = air.alloc(
+                                        [1, 1, tile_m // r, tile_k_l1 // s, r, s],
+                                        bf16,
+                                        scope=h.private(),
+                                    )
                                 l1_b = air.alloc([tile_bytes], i8, scope=h.private())
                                 for j in air.sequential(k_per_l2):
+                                  if a_bfp16:
+                                    ops.load(l1_a, l2_a[tx, j, :])  # one packed A tile, already in L1 order
+                                  else:
                                     k1 = j * tile_k_l1
                                     # [M, K] read block-first: split each axis
                                     # into (tiles, within-tile), then bring the
@@ -359,13 +393,15 @@ def build_module(
                                         )
                                         .transpose(0, 1, 2, 4, 3, 5),
                                     )
-                                    ops.load(l1_b, l2_b[ty, j, :])
-                                    if rope:
-                                        matmul(l1_a, l1_b, acc, lut, flag)
-                                    else:
-                                        matmul(l1_a, l1_b, acc)
+                                  ops.load(l1_b, l2_b[ty, j, :])
+                                  if rope:
+                                      matmul(l1_a, l1_b, acc, lut, flag)
+                                  else:
+                                      matmul(l1_a, l1_b, acc)
 
-                    def drain_store(col_out):
+                    def drain_store(cb):
+                        # cb: this segment's output column block (index); its first output column is cb * l2_n / half
+                        col_out = cb * (l2_n // half)
                         with air.herd(
                             [range(herd_m), range(herd_n)],
                             name="herd_0",
@@ -378,19 +414,27 @@ def build_module(
                                     to_bf16(acc, lut, flag, drain)
                                 else:
                                     to_bf16(acc, drain)
-                                # The inverse walk: put the M axes back outside the
-                                # N ones. The 6-D form is deliberate -- it lets the
-                                # BD optimizer collapse (m_b, m_i) into a single
-                                # dimension, which is what fits an AIE2P 3-dim BD.
-                                ops.store(
-                                    drain[tx, ty, :, :, :, :].transpose(0, 1, 3, 4, 2, 5),
-                                    l2_c[tx, ty, :, :],
-                                )
+                                if pack_out:
+                                    # this core's [MB][blk_bytes] into the tile at its column-block slot ty
+                                    ops.store(drain[tx, ty, :, :, :], l2_c[tx, 0, :, ty, :])
+                                else:
+                                  # The inverse walk: put the M axes back outside the
+                                  # N ones. The 6-D form is deliberate -- it lets the
+                                  # BD optimizer collapse (m_b, m_i) into a single
+                                  # dimension, which is what fits an AIE2P 3-dim BD.
+                                  ops.store(
+                                      drain[tx, ty, :, :, :, :].transpose(0, 1, 3, 4, 2, 5),
+                                      l2_c[tx, ty, :, :],
+                                  )
 
-                        ops.store(
-                            l2_c.transpose(0, 2, 1, 3),
-                            C[row : row + l2_m, col_out : col_out + l2_n // half],
-                        )
+                        if pack_out:
+                            rt = li * herd_m  # first m tile of this segment
+                            ops.store(l2_c, C[rt : rt + herd_m, cb : cb + 1, :, :, :])
+                        else:
+                            ops.store(
+                                l2_c.transpose(0, 2, 1, 3),
+                                C[row : row + l2_m, col_out : col_out + l2_n // half],
+                            )
 
                     if a_resident:
                         # openfish G: A [l2_m, k] into L2 once per segment, then every column block against it.
@@ -404,7 +448,7 @@ def build_module(
                             zero_herd()
                             ops.load(l2_b, B[n_outer : n_outer + herd_n, :, :])
                             mm_herd()
-                            drain_store(lje * (l2_n // half))
+                            drain_store(lje)
                     else:
                         n_outer = lj * herd_n
                         zero_herd()
@@ -415,12 +459,16 @@ def build_module(
 
                             # Split the row axis of a plain [m, k] region into
                             # (core, within-tile). The split is the access pattern.
-                            ops.load(
-                                l2_a,
-                                A[
-                                    row : row + l2_m, k_l2_off : k_l2_off + tile_k_l2
-                                ].reshape(herd_m, tile_m, tile_k_l2),
-                            )
+                            if a_bfp16:
+                                rt = li * herd_m
+                                ops.load(l2_a, A[rt : rt + herd_m, k_chunk_off : k_chunk_off + k_per_l2, :])
+                            else:
+                                ops.load(
+                                    l2_a,
+                                    A[
+                                        row : row + l2_m, k_l2_off : k_l2_off + tile_k_l2
+                                    ].reshape(herd_m, tile_m, tile_k_l2),
+                                )
                             ops.load(
                                 l2_b,
                                 B[
@@ -431,7 +479,7 @@ def build_module(
                             )
                             mm_herd()
 
-                        drain_store(lj * (l2_n // half))
+                        drain_store(lj)
 
     # bfp16ebs8 is an AIE2P datatype and both lits are REQUIRES: ryzen_ai_npu2,
     # so the module is npu2-specific before the herd is even sized.
@@ -518,3 +566,11 @@ if __name__ == "__main__":
             min_correlation=0.999,
         )
     )
+
+
+def pairs_b(packed, tile_n, tile_k_l1):
+    """openfish (I, R58): B tiles [n_b][k_b] (72-byte blocks) -> [n_b / 2][k_b][n_b % 2], the order
+    the packed-A kernel reads B in (one stream)."""
+    nb, kb = tile_n // 8, tile_k_l1 // 8
+    p = packed.reshape(packed.shape[0], packed.shape[1], nb // 2, 2, kb, BFP16_BYTES_PER_BLOCK * 8)
+    return np.ascontiguousarray(p.transpose(0, 1, 2, 4, 3, 5)).reshape(packed.shape)

@@ -9,7 +9,9 @@
 #                                      2026-12-24, OPENFISH_NPU_GEMM_ARTIFACTS_WQKV); tile_k_l2 128 (even K-step count)
 #   $ARTIFACTS_DIR/gemm_bfp16w_ares/, gemm_bfp16w_silu_ares/, gemm_bfp16w_ropea_ares/  A rows resident in L2
 #                                      (--a-resident) for crf + upsample, fc1, wqkv (defaults since 2026-12-25)
-# Usage: [SHAPES="M K N ..." | SHAPES=none] [TUNED=0] [SILU=0] [ROPEA=0] [ARES=0] build_artifacts.sh
+#   $ARTIFACTS_DIR/gemm_bfp16w_silu_ares_pack/, gemm_bfp16w_abfp16/  fc1 writing fc2's packed bfp16 A tiles and fc2
+#                                      reading them (I part 1; defaults for fc1 / fc2 since 2026-12-25 R59)
+# Usage: [SHAPES="M K N ..." | SHAPES=none] [TUNED=0] [SILU=0] [ROPEA=0] [ARES=0] [PA=0] build_artifacts.sh
 #        (none: no untuned set; TUNED=0 / SILU=0: skip the tuned set / the fc1 + silu_mul kernel)
 set -euo pipefail
 KDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +52,7 @@ python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 1536 --tile-m 64 --tile-
     --epilogue rope_a --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ropea"
 fi
 
-[ "${ARES:-1}" = 0 ] && exit 0
+if [ "${ARES:-1}" != 0 ]; then
 # A rows resident in L2 (--a-resident, tile_k_l2 = K, up to 6 column blocks per segment); defaults since 2026-12-25
 # (configs/default.env _FC1 / _WQKV / _CRF / _UPSAMPLE). out_proj (2 blocks, 0.95x) and fc2 (K 2048) stay tuned.
 A_RES=(--tile-m 64 --tile-n 64 --tile-k-l1 64 --a-resident)
@@ -60,3 +62,12 @@ python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 4096 "${A_RES[@]}" --epi
     --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_silu_ares"  # fc1
 python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 1536 "${A_RES[@]}" --epilogue rope_a \
     --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ropea_ares"  # wqkv
+fi
+
+[ "${PA:-1}" = 0 ] && exit 0
+# fc1 -> fc2 with packed bfp16 activations (I part 1, from experimental/gemm_bfp16w_pa): fc1 resident + silu_mul_bfp16,
+# fc2 at its tuned tiles reading packed A (tile_k_l1 128 = fc1's herd_n * tile_n / 2)
+python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 4096 --tile-m 64 --tile-n 64 --tile-k-l1 64 --a-resident \
+    --epilogue silu_mul_bfp16 --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_silu_ares_pack"  # fc1
+python3 "$KDIR/build_artifact.py" --m 32768 --k 2048 --n 512 --tile-m 64 --tile-n 64 --tile-k-l1 128 --tile-k-l2 512 \
+    --a-bfp16 --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_abfp16"  # fc2

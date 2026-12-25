@@ -113,6 +113,10 @@ void openfish_linear_npu_dev_bf16(const char *op, const uint16_t *in, uint16_t *
                                   uint64_t in_dim, uint64_t out_dim) {
     linear_npu_dev_bf16(op, in, out, weight, n_rows, in_dim, out_dim);
 }
+void openfish_linear_npu_dev_packed(const char *op, const void *in, void *out, const float *weight, uint64_t n_rows,
+                                    uint64_t in_dim, uint64_t out_dim) {
+    linear_npu_dev_packed(op, in, out, weight, n_rows, in_dim, out_dim);
+}
 void openfish_silu_mul_npu_dev_bf16(const uint16_t *gate, const uint16_t *up, uint16_t *out, uint64_t n) {
     silu_mul_npu_dev_bf16(gate, up, out, n);
 }

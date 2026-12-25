@@ -54,6 +54,9 @@ void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, co
                              uint64_t N);
 void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, const float *weight, uint64_t rows, uint64_t K,
                          uint64_t N);
+// the same for a GEMM with packed bfp16 activations (npu_gemm_packed != 0): dx / dout are bf16 rows or packed bytes
+void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const float *weight, uint64_t rows, uint64_t K,
+                           uint64_t N);
 // gate, up, out: total bf16 elements each (rows of [y | gate] already split on the iGPU)
 void silu_mul_npu_dev_bf16(const uint16_t *dgate, const uint16_t *dup, uint16_t *dout, uint64_t total);
 void axpy_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy, uint16_t *dout, uint64_t n);
