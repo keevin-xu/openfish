@@ -128,6 +128,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
 | gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **promoted 12-24 (R52)**: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); kernel 1.24x vs wqkv + rope; slorado 22.7 -> 21.6 s, basecalls identical |
 | gemm_bfp16w_ares | G: A rows resident in L2 across column blocks (up to 6 per segment) | **promoted 12-25 (R54)**: bit-identical, fc1 1.18x / wqkv 1.24x / crf 1.33x / upsample 1.19x; slorado 21.57 -> 20.68 s |
+| add_rmsnorm_cc | H + B: fused residual + rmsnorm, hand-written microkernel, integrated (op `addrmsnorm`) | **works 12-25 (R55)**: bit-identical, kernel 2.0x vs axpy + rmsnorm; slorado 20.68 -> 18.67 s, basecalls identical; not promoted |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -337,3 +338,17 @@ default rope_a kernel, 8.60 -> 6.96 ms per launch. Limit: 8+ column blocks per s
 mlir-air; fc1 / crf run 4 blocks per segment (grid 4), so A is still read 4x at N = 4,096.
 Rollback: set `OPENFISH_NPU_GEMM_ARTIFACTS_FC1=$ART/gemm_bfp16w_silu`, `_WQKV=$ART/gemm_bfp16w_ropea`, and `_CRF=` /
 `_UPSAMPLE=` empty (back to gemm_bfp16w_tuned).
+
+## H + B — 2026-12-25 (R55, not promoted)
+
+`experimental/add_rmsnorm_cc`: B's v3 data movement with the per-row math in a C++ microkernel that repeats the DSL
+kernels' arithmetic (read from their lowered IR: floor rounding, mac, exact squares, lane tree, invsqrt). Bit-identical
+to axpy + rmsnorm on real L0 data; 1,464 -> 729 us per 8,192 rows (2.0x; data movement alone ~515 us). The first C++
+version (one row at a time) was no faster than the DSL (1,252 us): unpipelined loops and a library-call multiply;
+rows in groups of 4 with the row loops unrolled fixed it.
+Integrated: nn_npu op `addrmsnorm` (XY rows written by two strided iGPU copies), TxModel `run_norm` hook (HAVE_NPU),
+off unless `addrmsnorm` is in OPENFISH_NPU_OPS. slorado with it (`2026-12-25_044126_exp-addrmsnorm_50_rerun`): basecalls
+**50/50 identical** to R54, inference **18.67 s** (20.68), norm1 + norm2 3.36 -> 1.91 s. Details and the confounded
+first run: `add_rmsnorm_cc/NOTES.md`.
+Promotion would be: the kernel into `kernels/` + `build_artifacts.sh`, `addrmsnorm` in default.env's OPS, and the
+default binaries rebuilt (they predate the TxModel hook).
