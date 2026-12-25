@@ -32,7 +32,9 @@ CASES = {
     "plain_1024": (32768, 512, 1024, None),        # upsample
     "plain_512": (65536, 512, 512, None),          # out_proj (2 column blocks)
     "plain_2048": (32768, 512, 2048, None),        # repro only (8 column blocks)
+    "ropea_1536": (32768, 640, 1536, "rope_a"),    # wqkv + rope (the default wqkv kernel): K' = 512 + 128, tk2 128
 }
+ROPE_COLS, MARK_ROT, MARK_PLAIN, MARK_SKIP = 1024, 1, 2, 3
 
 
 def inputs(M, K, N):
@@ -44,6 +46,25 @@ def inputs(M, K, N):
     return a, b
 
 
+def rope_inputs(mm, M, KP, N):
+    """A' = [x | random [cos | sin] row | zeros], B' = pack([W.T ; zeros]) with the marked exponent bytes (as nn_npu)."""
+    import numpy as np
+    from ml_dtypes import bfloat16
+    K = KP - 2 * TK1
+    rng = np.random.default_rng(1234)
+    x = rng.standard_normal((M, K), dtype=np.float32)
+    table = rng.uniform(-1, 1, (1024, TK1)).astype(np.float32)
+    a = np.concatenate([x, table[np.arange(M) % 1024], np.zeros((M, TK1), np.float32)], 1).astype(bfloat16)
+    w = rng.standard_normal((K, N), dtype=np.float32) / np.sqrt(K)
+    b = np.concatenate([w, np.zeros((2 * TK1, N), np.float32)], 0).astype(bfloat16)
+    packed = mm.pack_b_bfp16ebs8(b, TN, TK1)
+    assert not (packed[:, -2:, :].reshape(-1, 9)[:, 1:]).any()
+    for nb in range(N // TN):
+        packed[nb, -2, ::9] = MARK_ROT if nb * TN < ROPE_COLS else MARK_PLAIN
+        packed[nb, -1, ::9] = MARK_SKIP
+    return a, packed
+
+
 def worker(kind, case, d, n_per_seg, compile_only):
     import numpy as np
     from ml_dtypes import bfloat16
@@ -51,7 +72,7 @@ def worker(kind, case, d, n_per_seg, compile_only):
     ares = kind == "ares"
     kdir = HERE if ares else NPU / "kernels" / "gemm_bfp16w"
     d.mkdir(parents=True, exist_ok=True)
-    defs = "-DOPENFISH_EPILOGUE_SILU_MUL" if epi == "silu_mul" else ""
+    defs = {"silu_mul": "-DOPENFISH_EPILOGUE_SILU_MUL", "rope_a": "-DOPENFISH_EPILOGUE_ROPE_A"}.get(epi, "")
     subprocess.run(["make", "-s", "-C", str(kdir), "compile-kernel", f"BUILD_DIR={d}", f"TILE_M={TM}", f"TILE_N={TN}",
                     f"TILE_K_L1={TK1}", f"KERNEL_DEFS={defs}"], check=True, capture_output=True, text=True)
     os.chdir(d)
@@ -63,7 +84,8 @@ def worker(kind, case, d, n_per_seg, compile_only):
         blocks = N // (TN * HERD_N)
         nps = max(x for x in range(1, min(n_per_seg, blocks) + 1) if blocks % x == 0)
         kw.update(a_resident=True, n_per_seg=nps)
-    module = mm.build_module(M, K, N, TM, K if ares else TK2, TK1, TN, HERD_M, HERD_N, **kw)
+    tk2 = K if ares else (128 if epi == "rope_a" else TK2)  # the default rope_a kernel uses tk2 128
+    module = mm.build_module(M, K, N, TM, tk2, TK1, TN, HERD_M, HERD_N, **kw)
     (d / "air.mlir").write_text(str(module))
     be = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                     instance_name="matmul_bf16_x_bfp16", n_perf_iters=10, n_warmup_iters=3)
@@ -72,8 +94,11 @@ def worker(kind, case, d, n_per_seg, compile_only):
     r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg")}
     if compile_only:
         return r
-    a, b = inputs(M, K, N)
-    packed = mm.pack_b_bfp16ebs8(b, TN, TK1)
+    if epi == "rope_a":
+        a, packed = rope_inputs(mm, M, K, N)
+    else:
+        a, b = inputs(M, K, N)
+        packed = mm.pack_b_bfp16ebs8(b, TN, TK1)
     n_out = N // 2 if epi == "silu_mul" else N
     inv = be.load(art)
     try:
