@@ -50,3 +50,9 @@ traffic.
   no longer holds; the resident-A result is the evidence for DDR traffic.
 - Not yet tested: rope_a (wqkv's real kernel, K' 640) and silu with more blocks; projected slorado kernel saving
   ~0.8-0.9 s (fc1 -0.48, wqkv ~-0.28 if rope_a matches plain, crf -0.08; out_proj stays default).
+- rope_a (wqkv's real kernel, K' 640, tk2 640, 6 blocks / segment) vs the default rope_a kernel (tk2 128), random x and
+  table, marked B chunks: bit-identical, 8.60 -> 6.96 ms (1.24x) (`check/2026-12-25_042325`).
+
+## Promoted 2026-12-25 (R54)
+Into `kernels/gemm_bfp16w` (`--a-resident`); fc1, wqkv, crf, upsample. slorado with nothing set: 21.57 -> 20.68 s,
+basecalls 50/50 identical. See experimental/README.md.

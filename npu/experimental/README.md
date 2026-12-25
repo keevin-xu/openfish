@@ -127,6 +127,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_l2pp | C: double-buffered L2 staging (two A/B sets, K-chunk loop unrolled) | **dropped 12-24**: the compiler already double-buffers L2 and L1 in the default GEMMs (two slabs per memtile / core in aie.air.mlir); the manual version runs out of shim DMA channels |
 | gemm_bfp16w_rope | D: wqkv + rope (rope as the drain's epilogue, cos/sin table as a 4th input) | **blocked 12-24**: the extra input stream does not fit the shim DMA channels (12 of 16 already used; a 9th logical shim tile), and the one layout that fits crashes aircc (air-to-aie assertion) |
 | gemm_bfp16w_ropea | D, second design: rope table carried in A (64 extra K columns + a skip step), zero-weight K chunks in B marked 1 / 2 / 3 (rotate / plain / skip) | **promoted 12-24 (R52)**: bit-identical to wqkv -> rope (ROPE_ROUNDING floor); kernel 1.24x vs wqkv + rope; slorado 22.7 -> 21.6 s, basecalls identical |
+| gemm_bfp16w_ares | G: A rows resident in L2 across column blocks (up to 6 per segment) | **promoted 12-25 (R54)**: bit-identical, fc1 1.18x / wqkv 1.24x / crf 1.33x / upsample 1.19x; slorado 21.57 -> 20.68 s |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
@@ -315,4 +316,24 @@ measured; G and I overlap.
 | Z | iGPU and NPU at the same time: split each batch in two, sdp_attn on one half while the NPU does ff on the other | TxModel / scheduling | up to ~5 s (capped by sdp_attn) | **last**, after the NPU-side work (it changes the timings the rest is measured against); letters before Z are free for items added in between. Added 2026-12-25 |
 
 Suggested order: G first (largest, and its result decides I), H independent of it; Z last.
-G status 2026-12-25 (R53): bit-identical, 1.18-1.33x on fc1 / crf / wqkv shape / upsample, 0.95x out_proj; 8+ column trips per segment hang (compiler), cap 6; rope_a and integration not done (`gemm_bfp16w_ares/NOTES.md`).
+G status: **promoted 2026-12-25 (R54, 20.68 s)**, see the section below.
+
+## Promoted to the default — 2026-12-25 (G, resident A; R54)
+
+Check run with nothing set (`~/custom-profiling-logs/2026-12-25_042633_default_check_r54/`): basecalls **50/50
+identical** to R52; inference **20.68 s** (R52 21.57 s), wall 22.20 s. Kernel s R52 -> R54: fc1 3.131 -> 2.707, wqkv
+1.190 -> 0.967, crf 0.339 -> 0.259, upsample 0.043 -> 0.038 (fc2 / out_proj unchanged kernels, 1.135 / 0.359); stage s:
+ff 6.08 -> 5.67, wqkv ("mm") 2.22 -> 1.95, crf 0.65 -> 0.58; others within noise. Peak RAM 1.80 GB (1.70).
+
+| what | where | before -> after |
+|---|---|---|
+| resident-A schedule | `kernels/gemm_bfp16w/matmul_bf16_x_bfp16.py` `build_module(..., a_resident, n_per_seg)`; `build_artifact.py --a-resident [--n-per-seg 6]` (tile_k_l2 = the kernel's K, manifest a_resident / n_per_seg) | non-resident IR identical to before for plain / silu / rope_a / fc2 (server); microkernel unchanged |
+| kernels | `artifacts/gemm_bfp16w_ares/` (crf be45b630, upsample 1828f2f7), `gemm_bfp16w_silu_ares/` (fc1 074bd67f), `gemm_bfp16w_ropea_ares/` (wqkv 0c00a2c8, 6 blocks / segment); `build_artifacts.sh` (`ARES=0` skips) | new folders; the old ones untouched |
+| default settings | `configs/default.env` | `_FC1 -> gemm_bfp16w_silu_ares`, `_WQKV -> gemm_bfp16w_ropea_ares`, new `_CRF` / `_UPSAMPLE -> gemm_bfp16w_ares` |
+| binaries | none: no C++ change (same args, layouts and manifest fields nn_npu reads) | `~/p0/bin/default` unchanged (rocm-npu 801f58b8) |
+
+Rope_a with resident A (before promotion, `gemm_bfp16w_ares/check.py --cases ropea_1536`): bit-identical to the
+default rope_a kernel, 8.60 -> 6.96 ms per launch. Limit: 8+ column blocks per segment hang with the installed
+mlir-air; fc1 / crf run 4 blocks per segment (grid 4), so A is still read 4x at N = 4,096.
+Rollback: set `OPENFISH_NPU_GEMM_ARTIFACTS_FC1=$ART/gemm_bfp16w_silu`, `_WQKV=$ART/gemm_bfp16w_ropea`, and `_CRF=` /
+`_UPSAMPLE=` empty (back to gemm_bfp16w_tuned).
