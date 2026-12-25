@@ -24,7 +24,12 @@
 //
 //   /opt/rocm/bin/hipcc -x hip --offload-arch=gfx1151 -O2 -std=c++17 launch_queue_test.cpp -lxrt_coreutil -o launch_queue_test
 //   flock -x -w 600 $HOME/.npu.lock ./launch_queue_test <artifacts>/addrmsnorm_n512.elf [R] \
-//       [--gemm <fc1 pack elf> <fc2 abfp16 elf>]
+//       [--gemm <fc1 pack elf> <fc2 abfp16 elf>] [--stress <norm calls> <gemm calls>]
+//
+// --stress (approach 5): in-flight calls (as c / e2) with no BO syncs and no guard, every output wiped to 0xFF before
+// each call; right after the last wait the iGPU reads every launch's tail (stale = still 0xFF), then the whole output
+// is compared with the reference. Run twice: iGPU idle, then with a concurrent iGPU load (a read-modify-write kernel
+// over 512 MB, relaunched back to back on its own non-blocking stream).
 // (a shell without ~/npu-env.sh: ROCm). Exit 0 if every mode that ran is bit-identical with no unwritten values.
 
 #include <hip/hip_runtime.h>
@@ -40,6 +45,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -50,6 +56,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define HIPC(x)                                                                               \
@@ -216,6 +223,100 @@ static void run_mode(const std::string &name, int R, const std::function<void()>
     fflush(stdout);
 }
 
+// ---- stress (approach 5) ----
+__global__ void load_kernel(float *p, uint64_t n) {
+    for (uint64_t i = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x; i < n; i += (uint64_t)gridDim.x * blockDim.x) {
+        p[i] = p[i] * 0.999f + 1.0f;
+    }
+}
+struct igpu_load_t {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> kernels{0};
+    std::thread th;
+    float *buf = nullptr;
+    hipStream_t st = nullptr;
+    void start() {
+        const uint64_t n = 128ull << 20;  // 512 MB of floats
+        if (!buf) {
+            HIPC(hipMalloc((void **)&buf, n * sizeof(float)));
+            HIPC(hipMemset(buf, 0, n * sizeof(float)));
+            HIPC(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+            HIPC(hipDeviceSynchronize());
+        }
+        stop = false;
+        kernels = 0;
+        th = std::thread([this, n] {
+            while (!stop) {
+                hipLaunchKernelGGL(load_kernel, dim3(1024), dim3(256), 0, st, buf, n);
+                HIPC(hipStreamSynchronize(st));
+                kernels += 1;
+            }
+        });
+    }
+    void finish() {
+        stop = true;
+        th.join();
+    }
+};
+
+struct stress_out_t {
+    tensor_t *t;
+    const std::vector<uint8_t> *ref;
+    uint64_t per_launch;  // bytes per launch (tails at the end of each)
+    bool packed;
+    bool tails;           // check tails (false: only the full compare, e.g. a hand-off only the NPU reads)
+};
+// calls x (wipe outputs; call(); stale tails right after the last wait; full compare). No BO sync anywhere.
+static bool stress(const char *name, uint64_t calls, uint64_t launches, const std::function<void()> &call,
+                   std::vector<stress_out_t> outs, igpu_load_t *load) {
+    uint64_t stale_calls = 0, stale_tails = 0, bad_calls = 0, bad_bytes = 0;
+    size_t biggest = 0;
+    for (auto &o : outs) biggest = std::max<size_t>(biggest, o.t->bytes);
+    uint8_t *host = nullptr;
+    HIPC(hipHostMalloc((void **)&host, biggest));
+    std::vector<uint8_t> tail(kGuard);
+    if (load) load->start();
+    auto t0 = clock_type::now();
+    for (uint64_t c = 0; c < calls; ++c) {
+        for (auto &o : outs) HIPC(hipMemsetAsync(o.t->d, 0xFF, o.t->bytes, 0));
+        HIPC(hipStreamSynchronize(0));
+        call();
+        uint64_t st = 0;
+        for (auto &o : outs) {
+            if (!o.tails) continue;
+            for (uint64_t l = 0; l < launches; ++l) {
+                HIPC(hipMemcpy(tail.data(), o.t->d + (l + 1) * o.per_launch - kGuard, kGuard, hipMemcpyDeviceToHost));
+                st += marked(tail.data(), kGuard, o.packed);
+            }
+        }
+        stale_tails += st;
+        stale_calls += st > 0;
+        bool bad = false;
+        for (auto &o : outs) {
+            HIPC(hipMemcpy(host, o.t->d, o.t->bytes, hipMemcpyDeviceToHost));
+            if (std::memcmp(host, o.ref->data(), o.t->bytes) != 0) {
+                bad = true;
+                for (uint64_t i = 0; i < o.t->bytes; ++i) bad_bytes += host[i] != (*o.ref)[i];
+            }
+        }
+        bad_calls += bad;
+    }
+    const double s = ms_since(t0) / 1e3;
+    uint64_t kernels = 0;
+    if (load) {
+        load->finish();
+        kernels = load->kernels;
+    }
+    HIPC(hipHostFree(host));
+    const bool ok = bad_calls == 0 && stale_tails == 0;
+    printf("stress %-5s %-9s %lu calls in %.1f s (iGPU load kernels %lu): calls with stale tails %lu (%lu tails), calls "
+           "with output != reference %lu (%lu bytes) -> %s\n",
+           name, load ? "iGPU load" : "iGPU idle", (unsigned long)calls, s, (unsigned long)kernels, (unsigned long)stale_calls,
+           (unsigned long)stale_tails, (unsigned long)bad_calls, (unsigned long)bad_bytes, ok ? "ok" : "FAIL");
+    fflush(stdout);
+    return ok;
+}
+
 static std::vector<uint8_t> read_all(tensor_t &t) {
     std::vector<uint8_t> v(t.bytes);
     t.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
@@ -230,10 +331,16 @@ int main(int argc, char **argv) {
     }
     int R = 20;
     std::string fc1_path, fc2_path;
+    uint64_t stress_norm = 0, stress_gemm = 0;
+    igpu_load_t load;
     for (int i = 2; i < argc; ++i) {
         if (std::string(argv[i]) == "--gemm" && i + 2 < argc) {
             fc1_path = argv[i + 1];
             fc2_path = argv[i + 2];
+            i += 2;
+        } else if (std::string(argv[i]) == "--stress" && i + 2 < argc) {
+            stress_norm = std::stoull(argv[i + 1]);
+            stress_gemm = std::stoull(argv[i + 2]);
             i += 2;
         } else {
             R = std::stoi(argv[i]);
@@ -362,6 +469,16 @@ int main(int argc, char **argv) {
             printf("d    runlist failed: %s\n", e.what());
         }
         g_results.push_back(rd);
+
+        if (stress_norm) {
+            auto call = [&] {
+                for (auto &r : runs) r.start();
+                for (auto &r : runs) wait_run(r);
+            };
+            for (igpu_load_t *ld : {(igpu_load_t *)nullptr, &load}) {
+                failed += !stress("norm", stress_norm, L, call, {{&out, &ref, c_l, false, true}}, ld);
+            }
+        }
     }
 
     // ---------------- part 2: fc1 -> fc2, 131,072 rows ----------------
@@ -496,6 +613,18 @@ int main(int argc, char **argv) {
             printf("e4   one hw_context with both ELFs / mixed runlist failed: %s\n", e.what());
         }
         g_results.push_back(re4);
+
+        if (stress_gemm) {
+            auto call = [&] {
+                for (auto &r : f1) r.start();
+                for (auto &r : f1) wait_run(r);
+                for (auto &r : f2) r.start();
+                for (auto &r : f2) wait_run(r);
+            };
+            for (igpu_load_t *ld : {(igpu_load_t *)nullptr, &load}) {
+                failed += !stress("fc1>2", stress_gemm, L, call, {{&packed, &ref_p, c1, true, false}, {&y, &ref_y, c2, false, true}}, ld);
+            }
+        }
     }
 
     printf("\nsummary (ms per call; stale = tails still the marker right after the last wait, before any sync)\n");

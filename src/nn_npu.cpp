@@ -1560,6 +1560,20 @@ bool inflight_on() {
     return on;
 }
 
+// Approach 5 (experimental/launch_overhead): OPENFISH_NPU_BO_SYNC=0 skips the per-launch bo.sync of in-flight inputs
+// and outputs (pool / staging memory is written and read by the iGPU and the NPU only, never through a CPU mapping).
+// Combine with OPENFISH_NPU_GUARD=0 to drop the stale-output check too; with the guard on, its counters show whether
+// any output tail was still stale without the syncs.
+bool inflight_bo_sync() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_BO_SYNC");
+        const bool v = !(e && std::string(e) == "0");
+        if (!v) fprintf(stderr, "[nn_npu] in-flight BO syncs: off (OPENFISH_NPU_BO_SYNC=0)\n");
+        return v;
+    }();
+    return on;
+}
+
 // Staging of at least `bytes` from the pool; true if it was (re)allocated (new memory).
 bool inflight_staging(void *&p, uint64_t &have, uint64_t bytes) {
     if (p && have >= bytes) return false;
@@ -1593,15 +1607,16 @@ void inflight_execute(const std::vector<inflight_run_t *> &rs, uint64_t c_bytes,
                       npu_stats_t &stats) {
     {
         TRACE_SCOPE("ph:npu_run");
+        const bool sync = inflight_bo_sync();
         for (inflight_run_t *r : rs) {
-            r->a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            if (sync) r->a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
             r->run.start();
         }
         for (inflight_run_t *r : rs) {
             if (r->run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
                 throw std::runtime_error(what + " launch timed out after 60 s");
             }
-            r->c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            if (sync) r->c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
         }
     }
     std::vector<shared_buf_t *> outs;
