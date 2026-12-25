@@ -32,6 +32,7 @@ CASES = {
     "plain_1024": (32768, 512, 1024, None),        # upsample
     "plain_512": (65536, 512, 512, None),          # out_proj (2 column blocks)
     "plain_2048": (32768, 512, 2048, None),        # repro only (8 column blocks)
+    "plain_1792": (32768, 512, 1792, None),        # repro only (7 column blocks: A-slab lock 56 <= 63)
     "ropea_1536": (32768, 640, 1536, "rope_a"),    # wqkv + rope (the default wqkv kernel): K' = 512 + 128, tk2 128
 }
 ROPE_COLS, MARK_ROT, MARK_PLAIN, MARK_SKIP = 1024, 1, 2, 3
