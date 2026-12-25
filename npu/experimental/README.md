@@ -395,3 +395,19 @@ TxModel changes).
   `gemm_bfp16w_silu_ares`).
 - Check (`2026-12-25_081518_default_check_r59`): basecalls **50/50 identical** to R56; inference 18.63 s; ff 4.72 s
   (R55 5.39). The total hides the gain in a single run (cold-start conv +0.33 s, norm spread +0.19 s).
+
+## L, step 1 — chained NPU buffers — 2026-12-25 (R60, not promoted)
+
+No experiment folder: nn_npu + TxModel, off unless `OPENFISH_NPU_CHAIN=1` (binaries `~/p0/bin/exp-chain`).
+- Mechanism (`test/subrange_bo_test.cpp`): HIP exports a sub-range as the whole allocation, so each pool allocation is
+  imported once and launches bind XRT sub-buffers `xrt::bo(parent, size, offset)` (bit-identical, ~0.1 us each).
+- nn_npu: `npu_shared_alloc` pool; GEMMs and row kernels bind a pool input / output for a launch instead of copying;
+  `addrmsnorm_npu_dev_xy` takes the [x | y] rows ready-made. TxModel puts fc1's input cast, the packed fc1 -> fc2
+  tensor, fc2 / out_proj outputs and the norm's rows + output in the pool.
+- Result (`2026-12-25_082535_exp-chain-l1_50`): basecalls 50/50 identical, every fc1 / fc2 / norm launch in place, but
+  stage times within single-run noise of R59 (ff 4.72 -> 4.64 s; norms, out_proj unchanged). A trace shows why: the
+  copies were mostly hidden; what remains per launch is BO syncs, the stale-output guard and waits for queued iGPU work,
+  and each GEMM call spends 2-5 ms before its first launch (`test/setarg_cost_test.cpp`: set_arg on a GEMM ELF costs
+  0.06-0.55 ms even for the same BO; nn_npu sets 5 per call). Ledger R60.
+- Possible next steps: cached run objects per argument set (no set_arg in steady state), no guard / BO sync on
+  NPU -> NPU pool buffers, then L's copies only where an iGPU op reads.
