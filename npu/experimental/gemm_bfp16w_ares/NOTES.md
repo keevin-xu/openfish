@@ -56,3 +56,19 @@ traffic.
 ## Promoted 2026-12-25 (R54)
 Into `kernels/gemm_bfp16w` (`--a-resident`); fc1, wqkv, crf, upsample. slorado with nothing set: 21.57 -> 20.68 s,
 basecalls 50/50 identical. See experimental/README.md.
+
+## G follow-up 2026-12-25 (R57): the "8+ trips hang" is the 6-bit memtile lock
+- The A slab's memtile lock starts at (column blocks per segment) x (K steps): 4 -> 32 works, 6 -> 48 works,
+  **7 -> 56 works** (new repro plain 512x1792, 7 blocks, grid 1: bit-identical, 10.86 -> 6.81 ms, 1.60x), 8 -> 64
+  hangs, 16 -> the compiler emits 8 (hangs). AIE locks are 6-bit, so reads per slab per segment must be <= 63. The
+  kernel docstring / build_artifact.py now say so (and assert it).
+- Nested column loops (4 x 4): the lock is still sized for one inner trip (8). Not a fix.
+- A slab split along K into sub-slabs with their own locks (`a_ksplit`): 16 blocks x 4 sub-slabs, and 8 blocks x 2,
+  both fail to compile: "'aie.memtile_dma' op has more than 48 blocks" (memtile DMA block limit).
+- tile_k_l1 128 (4 K steps per block): 8 blocks per segment fit one slab (lock 32). Bit-identical to the default
+  kernel (tile_k_l1 64). ms per launch, default -> 4 blocks / tk1 64 (promoted) -> 8 blocks / tk1 128:
+  plain 512x4096 21.33 -> 16.11 -> **15.31**; silu (fc1) 22.60 -> 18.60 -> **18.25** (`check/2026-12-25_050140`).
+  2-5% over the promoted kernels, about the run-to-run spread; ~0.05 s in slorado. Not promoted. 16 blocks with
+  tk1 128 needs a 2-way split and fails on the 48-block limit.
+- Reading: halving fc1's remaining A reads again buys little, so the GEMMs are now limited elsewhere (B and C traffic,
+  or compute: K, inner loop).

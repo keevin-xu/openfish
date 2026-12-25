@@ -317,7 +317,7 @@ measured; G and I overlap.
 | Z | iGPU and NPU at the same time: split each batch in two, sdp_attn on one half while the NPU does ff on the other | TxModel / scheduling | up to ~5 s (capped by sdp_attn) | **last**, after the NPU-side work (it changes the timings the rest is measured against); letters before Z are free for items added in between. Added 2026-12-25 |
 
 Suggested order: G first (largest, and its result decides I), H independent of it; Z last.
-G status: **promoted 2026-12-25 (R54, 20.68 s)**, see the section below.
+G status: **promoted 2026-12-25 (R54, 20.68 s)**, see the section below. Follow-up (R57): the 8+ block limit was the 6-bit memtile lock (blocks x K steps <= 63); 8 blocks with tile_k_l1 128 run bit-identical but only 2-5% faster for fc1 / crf (~0.05 s), 16 blocks hit the 48-block memtile DMA limit. Not promoted (`gemm_bfp16w_ares/NOTES.md`).
 
 ## Promoted to the default — 2026-12-25 (G, resident A; R54)
 

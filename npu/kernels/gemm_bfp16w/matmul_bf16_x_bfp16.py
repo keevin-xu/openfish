@@ -221,8 +221,9 @@ def build_module(
     openfish: a_resident=True (promoted 2026-12-25 from experimental/gemm_bfp16w_ares, "G") loads the segment's A rows
     [l2_m, k] into L2 once and sweeps n_per_seg output-column blocks against it, instead of reloading A for every
     column block. Needs tile_k_l2 == k (one K chunk: the herd walks all K steps of the resident slab). Per output tile
-    the K order and the microkernel calls are unchanged, so C is bit-identical to a_resident=False. Keep n_per_seg <= 6:
-    with the installed mlir-air (6746658f) 8+ column trips per segment hang (ERT timeout; see the experiment's NOTES).
+    the K order and the microkernel calls are unchanged, so C is bit-identical to a_resident=False. Limit: the A slab's
+    memtile lock counts its reads per segment (n_per_seg x k / tile_k_l1) and locks are 6-bit, so that product must be
+    <= 63 (64 hangs: ERT timeout; above that the compiler emits a wrong count). Found 2026-12-25 (experiment NOTES).
     """
     r, s, t = 8, 8, 8
     assert m % (tile_m * herd_m) == 0

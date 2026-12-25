@@ -43,7 +43,8 @@ ap.add_argument("--rope-cols", type=int, default=1024, help="rope_a: leading out
 ap.add_argument("--a-resident", action="store_true",
                 help="A rows resident in L2 across column blocks (tile_k_l2 = the kernel's K; --tile-k-l2 is ignored)")
 ap.add_argument("--n-per-seg", type=int, default=6,
-                help="--a-resident: cap on column blocks per segment (largest divisor <= cap; 8+ hang)")
+                help="--a-resident: cap on column blocks per segment (largest divisor <= cap); blocks x K steps "
+                     "(K / tile_k_l1) must be <= 63 (6-bit memtile lock)")
 args = ap.parse_args()
 
 TILE = dict(tile_m=args.tile_m, tile_k_l2=args.tile_k_l2 or args.k, tile_k_l1=args.tile_k_l1, tile_n=args.tile_n,
@@ -64,6 +65,7 @@ if args.a_resident:
     TILE["tile_k_l2"] = K_EXT
     blocks = N // (TILE["tile_n"] * TILE["herd_n"])
     NPS = max(x for x in range(1, min(args.n_per_seg, blocks) + 1) if blocks % x == 0)
+    assert NPS * (K_EXT // TILE["tile_k_l1"]) <= 63, "--a-resident: blocks x K steps > 63 (6-bit memtile lock)"
 if ropea:
     assert TILE["tile_n"] == TILE["tile_k_l1"], "rope_a: tile_n must equal tile_k_l1 (one head)"
     assert K_EXT % TILE["tile_k_l2"] == 0 and (TILE["tile_k_l2"] // TILE["tile_k_l1"]) % 2 == 0, \
