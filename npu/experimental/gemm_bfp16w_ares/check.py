@@ -10,7 +10,7 @@ after 3 warm-up) and, for the plain cases, correlation of the first 1,024 rows w
 
   source ~/npu-env.sh && cd ~/slorado/openfish/npu
   flock -x -w 1800 $NPU_LOCK python3 experimental/gemm_bfp16w_ares/check.py [--cases plain_4096 silu_4096 ...]
-      [--n-per-seg N] [--compile-only]
+      [--n-per-seg CAP] [--compile-only]
 """
 import argparse
 import datetime
@@ -59,14 +59,16 @@ def worker(kind, case, d, n_per_seg, compile_only):
     from air.backend.xrt import XRTBackend
     kw = dict(epilogue=epi)
     if ares:
-        kw.update(a_resident=True, n_per_seg=n_per_seg)
+        blocks = N // (TN * HERD_N)
+        nps = max(x for x in range(1, min(n_per_seg, blocks) + 1) if blocks % x == 0)
+        kw.update(a_resident=True, n_per_seg=nps)
     module = mm.build_module(M, K, N, TM, K if ares else TK2, TK1, TN, HERD_M, HERD_N, **kw)
     (d / "air.mlir").write_text(str(module))
     be = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                     instance_name="matmul_bf16_x_bfp16", n_perf_iters=10, n_warmup_iters=3)
     t0 = time.time()
     art = be.compile(module)
-    r = {"compile_s": round(time.time() - t0, 1)}
+    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg")}
     if compile_only:
         return r
     a, b = inputs(M, K, N)
@@ -90,7 +92,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="~/p0/exp/gemm_bfp16w_ares/check")
     ap.add_argument("--cases", nargs="+", default=["plain_4096", "silu_4096", "plain_1536"], choices=list(CASES))
-    ap.add_argument("--n-per-seg", type=int, default=None, help="column blocks per segment (default: all)")
+    ap.add_argument("--n-per-seg", type=int, default=8,
+                    help="cap on column blocks per segment (largest divisor of the case's block count <= cap). Above 8 "
+                         "the installed compiler keeps the column loop rolled and sizes the A-slab lock for one trip "
+                         "(16 blocks: lock 8 instead of 128 -> ERT timeout)")
     ap.add_argument("--compile-only", action="store_true", help="build the ares kernels only, no NPU")
     ap.add_argument("--worker", nargs=3, metavar=("KIND", "CASE", "DIR"))
     a = ap.parse_args()
@@ -110,7 +115,7 @@ def main():
             d = out / f"{case}_{kind}"
             t0 = time.time()
             cmd = [sys.executable, __file__, "--worker", kind, case, str(d)]
-            cmd += (["--n-per-seg", str(a.n_per_seg)] if a.n_per_seg else []) + (["--compile-only"] if a.compile_only else [])
+            cmd += ["--n-per-seg", str(a.n_per_seg)] + (["--compile-only"] if a.compile_only else [])
             p = subprocess.run(cmd, capture_output=True, text=True)
             d.mkdir(parents=True, exist_ok=True)
             (d / "worker.log").write_text(p.stdout + p.stderr)
