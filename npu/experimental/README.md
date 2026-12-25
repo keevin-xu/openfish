@@ -130,6 +130,7 @@ alongside the iGPU, which faster kernels help.
 | gemm_bfp16w_ares | G: A rows resident in L2 across column blocks (up to 6 per segment) | **promoted 12-25 (R54)**: bit-identical, fc1 1.18x / wqkv 1.24x / crf 1.33x / upsample 1.19x; slorado 21.57 -> 20.68 s |
 | add_rmsnorm_cc | H + B: fused residual + rmsnorm, hand-written microkernel, integrated (op `addrmsnorm`) | **promoted 12-25 (R56)**: bit-identical, kernel 2.0x vs axpy + rmsnorm; slorado 20.68 -> 18.67 s (R55), basecalls identical |
 | gemm_bfp16w_pa | I (part 1): fc1's epilogue writes fc2's packed bfp16 A tiles; fc2 reads them (A / B in block pairs) | **works 12-25 (R58)**: fc2 output bit-identical; fc1 1.09x, fc2 1.47x; slorado ff 5.51 -> 4.71 s, basecalls identical; **promoted 12-25 (R59)** |
+| launch_overhead | plan for taking the CPU out from between launches after L1: 1 bigger launches, 2a runlist, 2b multi-launch ELF, 3 pipelining, 4 XRT-owned memory, 5 no guard / sync on NPU -> NPU buffers (`launch_overhead/README.md`) | **planned 12-25**, not started |
 
 ## Promoted to the default — 2026-12-24 (steps 1 and 2; R42 results, R43 promotion)
 
