@@ -99,7 +99,7 @@ def main():
         d = out / name
         t0 = time.time()
         cmd = [sys.executable, __file__, "--dump-dir", str(a.dump_dir), "--worker", kind, str(d), str(mf), str(rpd),
-               "--defs", "-DOPENFISH_COPY_ONLY" if name.endswith("_copy") else ""]
+               "--defs=" + ("-DOPENFISH_COPY_ONLY" if name.endswith("_copy") else "")]
         p = subprocess.run(cmd + (["--compile-only"] if a.compile_only else []), capture_output=True, text=True)
         d.mkdir(parents=True, exist_ok=True)
         (d / "worker.log").write_text(p.stdout + p.stderr)
