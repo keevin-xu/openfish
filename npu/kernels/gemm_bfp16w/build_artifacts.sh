@@ -7,7 +7,9 @@
 #                                      2026-12-24, OPENFISH_NPU_GEMM_ARTIFACTS_FC1)
 #   $ARTIFACTS_DIR/gemm_bfp16w_ropea/  wqkv with the rope epilogue, table carried in A (default for wqkv since
 #                                      2026-12-24, OPENFISH_NPU_GEMM_ARTIFACTS_WQKV); tile_k_l2 128 (even K-step count)
-# Usage: [SHAPES="M K N ..." | SHAPES=none] [TUNED=0] [SILU=0] [ROPEA=0] build_artifacts.sh
+#   $ARTIFACTS_DIR/gemm_bfp16w_ares/, gemm_bfp16w_silu_ares/, gemm_bfp16w_ropea_ares/  A rows resident in L2
+#                                      (--a-resident) for crf + upsample, fc1, wqkv (defaults since 2026-12-25)
+# Usage: [SHAPES="M K N ..." | SHAPES=none] [TUNED=0] [SILU=0] [ROPEA=0] [ARES=0] build_artifacts.sh
 #        (none: no untuned set; TUNED=0 / SILU=0: skip the tuned set / the fc1 + silu_mul kernel)
 set -euo pipefail
 KDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,7 +44,19 @@ python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 4096 --tile-m 64 --tile-
     --epilogue silu_mul --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_silu"
 fi
 
-[ "${ROPEA:-1}" = 0 ] && exit 0
+if [ "${ROPEA:-1}" != 0 ]; then
 # wqkv + rope fused (rope table in A, K' = 640); wqkv's tuned tiles except tile_k_l2 128 (640 / 64 = 10 steps)
 python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 1536 --tile-m 64 --tile-n 64 --tile-k-l1 64 --tile-k-l2 128 \
     --epilogue rope_a --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ropea"
+fi
+
+[ "${ARES:-1}" = 0 ] && exit 0
+# A rows resident in L2 (--a-resident, tile_k_l2 = K, up to 6 column blocks per segment); defaults since 2026-12-25
+# (configs/default.env _FC1 / _WQKV / _CRF / _UPSAMPLE). out_proj (2 blocks, 0.95x) and fc2 (K 2048) stay tuned.
+A_RES=(--tile-m 64 --tile-n 64 --tile-k-l1 64 --a-resident)
+python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 4096 "${A_RES[@]}" --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ares"  # crf
+python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 1024 "${A_RES[@]}" --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ares"  # upsample
+python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 4096 "${A_RES[@]}" --epilogue silu_mul \
+    --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_silu_ares"  # fc1
+python3 "$KDIR/build_artifact.py" --m 32768 --k 512 --n 1536 "${A_RES[@]}" --epilogue rope_a \
+    --out-dir "$ARTIFACTS_DIR/gemm_bfp16w_ropea_ares"  # wqkv

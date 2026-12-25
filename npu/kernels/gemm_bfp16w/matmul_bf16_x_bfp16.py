@@ -209,12 +209,20 @@ def build_module(
     herd_m,
     herd_n,
     epilogue=None,
+    a_resident=False,
+    n_per_seg=None,
 ):
     """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
 
     openfish: epilogue="rope_a": wqkv + rope (see below). epilogue="silu_mul" (fc1 + silu_mul, from experimental/gemm_bfp16w_silu): each tile_n-wide output
     tile holds [y | gate] (the host interleaves fc1's weight rows per tile_n // 2), the drain herd writes
     silu(gate) * y, and C has n // 2 columns. None = the upstream kernel, unchanged.
+
+    openfish: a_resident=True (promoted 2026-12-25 from experimental/gemm_bfp16w_ares, "G") loads the segment's A rows
+    [l2_m, k] into L2 once and sweeps n_per_seg output-column blocks against it, instead of reloading A for every
+    column block. Needs tile_k_l2 == k (one K chunk: the herd walks all K steps of the resident slab). Per output tile
+    the K order and the microkernel calls are unchanged, so C is bit-identical to a_resident=False. Keep n_per_seg <= 6:
+    with the installed mlir-air (6746658f) 8+ column trips per segment hang (ERT timeout; see the experiment's NOTES).
     """
     r, s, t = 8, 8, 8
     assert m % (tile_m * herd_m) == 0
@@ -233,6 +241,13 @@ def build_module(
     if rope:
         assert tile_n == tile_k_l1, "rope_a: the table tile (tile_m x tile_k_l1) must match the output tile (one head)"
     half = 2 if epilogue == "silu_mul" else 1  # output columns per accumulator column
+    if a_resident:
+        assert tile_k_l2 == k, "a_resident: tile_k_l2 must be k (A [l2_m, k] stays in L2)"
+        if n_per_seg is None:
+            n_per_seg = n // tile_n // herd_n
+        assert (n // tile_n // herd_n) % n_per_seg == 0
+    else:
+        n_per_seg = 1
     assert (tile_n // half) % t == 0
 
     tile_bytes = bfp_tile_bytes(tile_n, tile_k_l1)
@@ -260,7 +275,7 @@ def build_module(
     )
 
     with air.launch(
-        [range(m // tile_m // herd_m), range(N_div // herd_n)],
+        [range(m // tile_m // herd_m), range(N_div // herd_n // n_per_seg)],
         name="matmul_bf16_x_bfp16",
     ) as launch:
 
@@ -297,41 +312,20 @@ def build_module(
                         lut = air.alloc([herd_m, herd_n, tile_m * tile_k_l1], bf16, scope=seg.shared())
                         flag = air.alloc([herd_m, herd_n, 16], i32, scope=seg.shared())
 
-                    row, col = li * l2_m, lj * l2_n
-                    n_outer = lj * herd_n
-                    col_out = lj * (l2_n // half)  # output column of this block in C
+                    row = li * l2_m
 
-                    with air.herd(
-                        [range(herd_m), range(herd_n)],
-                        name="herd_0",
-                        shape=(herd_m, herd_n),
-                    ) as zero_herd:
+                    def zero_herd():
+                        with air.herd(
+                            [range(herd_m), range(herd_n)],
+                            name="herd_0",
+                            shape=(herd_m, herd_n),
+                        ) as zh:
 
-                        @zero_herd.body
-                        def _(tx, ty):
-                            zero_acc(acc)
+                            @zh.body
+                            def _(tx, ty):
+                                zero_acc(acc)
 
-                    for k2 in air.sequential(k // tile_k_l2):
-                        k_l2_off = k2 * tile_k_l2
-                        k_chunk_off = k2 * k_per_l2
-
-                        # Split the row axis of a plain [m, k] region into
-                        # (core, within-tile). The split is the access pattern.
-                        ops.load(
-                            l2_a,
-                            A[
-                                row : row + l2_m, k_l2_off : k_l2_off + tile_k_l2
-                            ].reshape(herd_m, tile_m, tile_k_l2),
-                        )
-                        ops.load(
-                            l2_b,
-                            B[
-                                n_outer : n_outer + herd_n,
-                                k_chunk_off : k_chunk_off + k_per_l2,
-                                :,
-                            ],
-                        )
-
+                    def mm_herd():
                         with air.herd(
                             [range(herd_m), range(herd_n)],
                             name="herd_0",
@@ -370,31 +364,73 @@ def build_module(
                                     else:
                                         matmul(l1_a, l1_b, acc)
 
-                    with air.herd(
-                        [range(herd_m), range(herd_n)],
-                        name="herd_0",
-                        shape=(herd_m, herd_n),
-                    ) as drain_herd:
+                    def drain_store(col_out):
+                        with air.herd(
+                            [range(herd_m), range(herd_n)],
+                            name="herd_0",
+                            shape=(herd_m, herd_n),
+                        ) as drain_herd:
 
-                        @drain_herd.body
-                        def _(tx, ty):
-                            if rope:
-                                to_bf16(acc, lut, flag, drain)
-                            else:
-                                to_bf16(acc, drain)
-                            # The inverse walk: put the M axes back outside the
-                            # N ones. The 6-D form is deliberate -- it lets the
-                            # BD optimizer collapse (m_b, m_i) into a single
-                            # dimension, which is what fits an AIE2P 3-dim BD.
-                            ops.store(
-                                drain[tx, ty, :, :, :, :].transpose(0, 1, 3, 4, 2, 5),
-                                l2_c[tx, ty, :, :],
+                            @drain_herd.body
+                            def _(tx, ty):
+                                if rope:
+                                    to_bf16(acc, lut, flag, drain)
+                                else:
+                                    to_bf16(acc, drain)
+                                # The inverse walk: put the M axes back outside the
+                                # N ones. The 6-D form is deliberate -- it lets the
+                                # BD optimizer collapse (m_b, m_i) into a single
+                                # dimension, which is what fits an AIE2P 3-dim BD.
+                                ops.store(
+                                    drain[tx, ty, :, :, :, :].transpose(0, 1, 3, 4, 2, 5),
+                                    l2_c[tx, ty, :, :],
+                                )
+
+                        ops.store(
+                            l2_c.transpose(0, 2, 1, 3),
+                            C[row : row + l2_m, col_out : col_out + l2_n // half],
+                        )
+
+                    if a_resident:
+                        # openfish G: A [l2_m, k] into L2 once per segment, then every column block against it.
+                        ops.load(
+                            l2_a,
+                            A[row : row + l2_m, :].reshape(herd_m, tile_m, k),
+                        )
+                        for nj in air.sequential(n_per_seg):
+                            lje = nj if N_div // herd_n // n_per_seg == 1 else lj * n_per_seg + nj
+                            n_outer = lje * herd_n
+                            zero_herd()
+                            ops.load(l2_b, B[n_outer : n_outer + herd_n, :, :])
+                            mm_herd()
+                            drain_store(lje * (l2_n // half))
+                    else:
+                        n_outer = lj * herd_n
+                        zero_herd()
+
+                        for k2 in air.sequential(k // tile_k_l2):
+                            k_l2_off = k2 * tile_k_l2
+                            k_chunk_off = k2 * k_per_l2
+
+                            # Split the row axis of a plain [m, k] region into
+                            # (core, within-tile). The split is the access pattern.
+                            ops.load(
+                                l2_a,
+                                A[
+                                    row : row + l2_m, k_l2_off : k_l2_off + tile_k_l2
+                                ].reshape(herd_m, tile_m, tile_k_l2),
                             )
+                            ops.load(
+                                l2_b,
+                                B[
+                                    n_outer : n_outer + herd_n,
+                                    k_chunk_off : k_chunk_off + k_per_l2,
+                                    :,
+                                ],
+                            )
+                            mm_herd()
 
-                    ops.store(
-                        l2_c.transpose(0, 2, 1, 3),
-                        C[row : row + l2_m, col_out : col_out + l2_n // half],
-                    )
+                        drain_store(lj * (l2_n // half))
 
     # bfp16ebs8 is an AIE2P datatype and both lits are REQUIRES: ryzen_ai_npu2,
     # so the module is npu2-specific before the herd is even sized.
