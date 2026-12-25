@@ -84,7 +84,10 @@ def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
     if ares:
         blocks = N // (TN * HERD_N)
         nps = max(x for x in range(1, min(n_per_seg, blocks) + 1) if blocks % x == 0)
-        kw.update(a_resident=True, n_per_seg=nps, n_inner=n_inner)
+        ks = 1  # smallest A split along K whose sub-slabs are read <= 63 times per segment (6-bit memtile lock)
+        while nps * (K // TK1) // ks > 63:
+            ks *= 2
+        kw.update(a_resident=True, n_per_seg=nps, n_inner=n_inner, a_ksplit=ks)
     tk2 = K if ares else (128 if epi == "rope_a" else TK2)  # the default rope_a kernel uses tk2 128
     module = mm.build_module(M, K, N, TM, tk2, TK1, TN, HERD_M, HERD_N, **kw)
     (d / "air.mlir").write_text(str(module))
@@ -92,7 +95,7 @@ def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
                     instance_name="matmul_bf16_x_bfp16", n_perf_iters=10, n_warmup_iters=3)
     t0 = time.time()
     art = be.compile(module)
-    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg"), "n_inner": kw.get("n_inner")}
+    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg"), "n_inner": kw.get("n_inner"), "a_ksplit": kw.get("a_ksplit")}
     if compile_only:
         return r
     if epi == "rope_a":

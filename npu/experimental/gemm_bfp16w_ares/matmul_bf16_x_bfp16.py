@@ -212,6 +212,7 @@ def build_module(
     a_resident=False,
     n_per_seg=None,
     n_inner=None,
+    a_ksplit=1,
 ):
     """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
 
@@ -246,8 +247,15 @@ def build_module(
         if n_per_seg is None:
             n_per_seg = n // tile_n // herd_n
         assert (n // tile_n // herd_n) % n_per_seg == 0
+        # a_ksplit (G follow-up 2026-12-25): the resident A slab as a_ksplit sub-slabs along K, each with its own lock.
+        # A memtile lock is 6-bit, and the slab's lock counts its reads per segment (column blocks x K steps): <= 63.
+        assert k % (a_ksplit * tile_k_l1) == 0
+        assert n_per_seg * (k // tile_k_l1) // a_ksplit <= 63, (
+            f"resident A: {n_per_seg} blocks x {k // tile_k_l1 // a_ksplit} K steps per sub-slab > 63 (6-bit lock); "
+            "raise a_ksplit")
     else:
         n_per_seg = 1
+        a_ksplit = 1
     assert (tile_n // half) % t == 0
 
     tile_bytes = bfp_tile_bytes(tile_n, tile_k_l1)
@@ -285,9 +293,11 @@ def build_module(
 
                 @seg.body
                 def _():
-                    l2_a = air.alloc(
-                        [herd_m, tile_m, tile_k_l2], bf16, scope=seg.private()
-                    )
+                    l2_as = [
+                        air.alloc([herd_m, tile_m, tile_k_l2 // a_ksplit], bf16, scope=seg.private())
+                        for _ in range(a_ksplit)
+                    ]
+                    l2_a = l2_as[0]
                     l2_b = air.alloc(
                         [herd_n, k_per_l2, tile_bytes], i8, scope=seg.private()
                     )
@@ -340,14 +350,18 @@ def build_module(
                                     scope=h.private(),
                                 )
                                 l1_b = air.alloc([tile_bytes], i8, scope=h.private())
-                                for j in air.sequential(k_per_l2):
+                                kq = k_per_l2 // a_ksplit  # K steps per A sub-slab (all of them: a_ksplit 1)
+                                for q in range(a_ksplit):
+                                  la = l2_as[q]
+                                  for j in air.sequential(kq):
                                     k1 = j * tile_k_l1
+                                    jb = j + q * kq if a_ksplit > 1 else j  # K step within this L2 chunk (B index)
                                     # [M, K] read block-first: split each axis
                                     # into (tiles, within-tile), then bring the
                                     # M tile axis outside the K one.
                                     ops.load(
                                         l1_a,
-                                        l2_a[tx, :, k1 : k1 + tile_k_l1]
+                                        la[tx, :, k1 : k1 + tile_k_l1]
                                         .reshape(
                                             1,
                                             1,
@@ -358,7 +372,7 @@ def build_module(
                                         )
                                         .transpose(0, 1, 2, 4, 3, 5),
                                     )
-                                    ops.load(l1_b, l2_b[ty, j, :])
+                                    ops.load(l1_b, l2_b[ty, jb, :])
                                     if rope:
                                         matmul(l1_a, l1_b, acc, lut, flag)
                                     else:
@@ -393,10 +407,12 @@ def build_module(
 
                     if a_resident:
                         # openfish G: A [l2_m, k] into L2 once per segment, then every column block against it.
-                        ops.load(
-                            l2_a,
-                            A[row : row + l2_m, :].reshape(herd_m, tile_m, k),
-                        )
+                        kc = k // a_ksplit
+                        for q in range(a_ksplit):
+                            ops.load(
+                                l2_as[q],
+                                A[row : row + l2_m, q * kc : (q + 1) * kc].reshape(herd_m, tile_m, kc),
+                            )
                         def column_block(nj):
                             lje = nj if N_div // herd_n // n_per_seg == 1 else lj * n_per_seg + nj
                             n_outer = lje * herd_n
