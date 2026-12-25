@@ -51,3 +51,10 @@ OPENFISH_NPU_GEMM_ARTIFACTS_FC1 / _FC2, 50 reads, unprofiled (`2026-12-25_052042
   fc2 host in 0.558 -> 0.416.
 - Other stages noisier than usual this run (addrmsnorm kernel 1.098 vs 0.92-0.98, crf host in 0.305 vs 0.13; iGPU at
   19 W at the start), so the total moves less than ff. Peak RAM 1.80 GB.
+
+## Promoted 2026-12-25 (R59)
+
+Copied into `kernels/gemm_bfp16w` (ktrace include path back to `../common`); `ir_same.py` here shows the 9 existing
+configs give the same IR as before. Rebuilt fc1 ELF is byte-identical to this folder's (b0fe6c3c); fc2 differs in 8 bytes
+of a small PDI section plus the UID note, which change on every build (three builds, three hashes). Default check
+`2026-12-25_081518_default_check_r59`: 50/50 identical, 18.63 s, ff 4.72 s.
