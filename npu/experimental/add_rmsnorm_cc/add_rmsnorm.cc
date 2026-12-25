@@ -25,6 +25,7 @@
 
 #define ARMS_STR(a) #a
 #define ARMS_LOOP_MIN(x) _Pragma(ARMS_STR(clang loop min_iteration_count(x)))
+#define ARMS_UNROLL_FULL _Pragma("clang loop unroll(full)")
 
 constexpr int V = 16;
 constexpr int G = 4;  // rows per group: their dependency chains interleave
@@ -60,6 +61,7 @@ template <int NR>
 static inline void rows(const bfloat16 *restrict xy, const bfloat16 *restrict w, bfloat16 *restrict out,
                         bfloat16 alpha) {
   ::aie::accum<accfloat, V> s[NR];
+  ARMS_UNROLL_FULL
   for (int g = 0; g < NR; ++g) {  // first chunk: s = k0 * k0
     const bfloat16 *x = xy + g * 2 * DIM_N;
     ::aie::accum<accfloat, V> a;
@@ -71,6 +73,7 @@ static inline void rows(const bfloat16 *restrict xy, const bfloat16 *restrict w,
   }
   ARMS_LOOP_MIN(DIM_N / V - 1)
   for (int i = V; i < DIM_N; i += V) {
+    ARMS_UNROLL_FULL
     for (int g = 0; g < NR; ++g) {
       const bfloat16 *x = xy + g * 2 * DIM_N;
       ::aie::accum<accfloat, V> a;
@@ -83,14 +86,16 @@ static inline void rows(const bfloat16 *restrict xy, const bfloat16 *restrict w,
     }
   }
   bfloat16 rb[NR];
+  ARMS_UNROLL_FULL
   for (int g = 0; g < NR; ++g) rb[g] = rstd_of(s[g]);
-  for (int g = 0; g < NR; ++g) {
-    const bfloat16 *restrict kr = kbuf + g * DIM_N;
-    bfloat16 *restrict o = out + g * DIM_N;
-    ARMS_LOOP_MIN(DIM_N / V)
-    for (int i = 0; i < DIM_N; i += V) {
-      ::aie::vector<bfloat16, V> t1 = ::aie::mul(::aie::load_v<V>(kr + i), rb[g]).template to_vector<bfloat16>();
-      ::aie::store_v(o + i, ::aie::mul(t1, ::aie::load_v<V>(w + i)).template to_vector<bfloat16>());
+  ARMS_LOOP_MIN(DIM_N / V)
+  for (int i = 0; i < DIM_N; i += V) {
+    const ::aie::vector<bfloat16, V> wv = ::aie::load_v<V>(w + i);
+    ARMS_UNROLL_FULL
+    for (int g = 0; g < NR; ++g) {
+      ::aie::vector<bfloat16, V> t1 =
+          ::aie::mul(::aie::load_v<V>(kbuf + g * DIM_N + i), rb[g]).template to_vector<bfloat16>();
+      ::aie::store_v(out + g * DIM_N + i, ::aie::mul(t1, wv).template to_vector<bfloat16>());
     }
   }
 }
