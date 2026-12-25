@@ -66,16 +66,17 @@ def rope_inputs(mm, M, KP, N):
     return a, packed
 
 
-def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
+def worker(kind, case, d, n_per_seg, compile_only, n_inner=None, ares_tk1=None):
     import numpy as np
     from ml_dtypes import bfloat16
     M, K, N, epi = CASES[case]
     ares = kind == "ares"
+    tk1 = (ares_tk1 or TK1) if ares else TK1  # the ares kernel's tile_k_l1 (G follow-up: 128 halves its K steps)
     kdir = HERE if ares else NPU / "kernels" / "gemm_bfp16w"
     d.mkdir(parents=True, exist_ok=True)
     defs = {"silu_mul": "-DOPENFISH_EPILOGUE_SILU_MUL", "rope_a": "-DOPENFISH_EPILOGUE_ROPE_A"}.get(epi, "")
     subprocess.run(["make", "-s", "-C", str(kdir), "compile-kernel", f"BUILD_DIR={d}", f"TILE_M={TM}", f"TILE_N={TN}",
-                    f"TILE_K_L1={TK1}", f"KERNEL_DEFS={defs}"], check=True, capture_output=True, text=True)
+                    f"TILE_K_L1={tk1}", f"KERNEL_DEFS={defs}"], check=True, capture_output=True, text=True)
     os.chdir(d)
     sys.path.insert(0, str(kdir))
     import matmul_bf16_x_bfp16 as mm
@@ -85,24 +86,24 @@ def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
         blocks = N // (TN * HERD_N)
         nps = max(x for x in range(1, min(n_per_seg, blocks) + 1) if blocks % x == 0)
         ks = 1  # smallest A split along K whose sub-slabs are read <= 63 times per segment (6-bit memtile lock)
-        while nps * (K // TK1) // ks > 63:
+        while nps * (K // tk1) // ks > 63:
             ks *= 2
         kw.update(a_resident=True, n_per_seg=nps, n_inner=n_inner, a_ksplit=ks)
     tk2 = K if ares else (128 if epi == "rope_a" else TK2)  # the default rope_a kernel uses tk2 128
-    module = mm.build_module(M, K, N, TM, tk2, TK1, TN, HERD_M, HERD_N, **kw)
+    module = mm.build_module(M, K, N, TM, tk2, tk1, TN, HERD_M, HERD_N, **kw)
     (d / "air.mlir").write_text(str(module))
     be = XRTBackend(omit_while_true_loop=False, output_format="elf", stack_size=2048, runtime_loop_tiling_sizes=[2, 2],
                     instance_name="matmul_bf16_x_bfp16", n_perf_iters=10, n_warmup_iters=3)
     t0 = time.time()
     art = be.compile(module)
-    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg"), "n_inner": kw.get("n_inner"), "a_ksplit": kw.get("a_ksplit")}
+    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg"), "n_inner": kw.get("n_inner"), "a_ksplit": kw.get("a_ksplit"), "tile_k_l1": tk1}
     if compile_only:
         return r
     if epi == "rope_a":
         a, packed = rope_inputs(mm, M, K, N)
     else:
         a, b = inputs(M, K, N)
-        packed = mm.pack_b_bfp16ebs8(b, TN, TK1)
+        packed = mm.pack_b_bfp16ebs8(b, TN, tk1)
     n_out = N // 2 if epi == "silu_mul" else N
     inv = be.load(art)
     try:
@@ -113,7 +114,7 @@ def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
     r["gemm_ms"] = be.last_latency_us / 1e3
     if epi is None:
         rows = 1024
-        ref = mm.cpu_reference_from_bfp_packed(packed, a[:rows], rows, K, N, TN, TK1).astype(np.float32)
+        ref = mm.cpu_reference_from_bfp_packed(packed, a[:rows], rows, K, N, TN, tk1).astype(np.float32)
         r["corr_vs_cpu_1024rows"] = float(np.corrcoef(out[:rows].astype(np.float32).ravel(), ref.ravel())[0, 1])
     return r
 
@@ -128,12 +129,13 @@ def main():
                          "the right lock (64) and still hang. 2-6 trips run bit-identical")
     ap.add_argument("--n-inner", type=int, default=None,
                     help="split the column sweep into nested loops of n_inner (G follow-up: 16 blocks as 4 x 4)")
+    ap.add_argument("--ares-tk1", type=int, default=None, help="tile_k_l1 of the ares kernel (default 64, as the default)")
     ap.add_argument("--compile-only", action="store_true", help="build the ares kernels only, no NPU")
     ap.add_argument("--worker", nargs=3, metavar=("KIND", "CASE", "DIR"))
     a = ap.parse_args()
     if a.worker:  # settings come from this process's own arguments, which the parent passes explicitly
         kind, case, d = a.worker[0], a.worker[1], Path(a.worker[2])
-        r = worker(kind, case, d, a.n_per_seg, a.compile_only, a.n_inner)
+        r = worker(kind, case, d, a.n_per_seg, a.compile_only, a.n_inner, a.ares_tk1)
         (d / "ms.json").write_text(json.dumps(r))
         return 0
     import numpy as np
@@ -149,6 +151,7 @@ def main():
             cmd = [sys.executable, __file__, "--worker", kind, case, str(d)]
             cmd += ["--n-per-seg", str(a.n_per_seg)] + (["--compile-only"] if a.compile_only else [])
             cmd += ["--n-inner", str(a.n_inner)] if a.n_inner else []
+            cmd += ["--ares-tk1", str(a.ares_tk1)] if a.ares_tk1 else []
             p = subprocess.run(cmd, capture_output=True, text=True)
             d.mkdir(parents=True, exist_ok=True)
             (d / "worker.log").write_text(p.stdout + p.stderr)
