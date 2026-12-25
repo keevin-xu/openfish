@@ -211,6 +211,7 @@ def build_module(
     epilogue=None,
     a_resident=False,
     n_per_seg=None,
+    n_inner=None,
 ):
     """bf16 A x bfp16ebs8 B mixed-precision GEMM with f32 L1 accumulator.
 
@@ -396,13 +397,24 @@ def build_module(
                             l2_a,
                             A[row : row + l2_m, :].reshape(herd_m, tile_m, k),
                         )
-                        for nj in air.sequential(n_per_seg):
+                        def column_block(nj):
                             lje = nj if N_div // herd_n // n_per_seg == 1 else lj * n_per_seg + nj
                             n_outer = lje * herd_n
                             zero_herd()
                             ops.load(l2_b, B[n_outer : n_outer + herd_n, :, :])
                             mm_herd()
                             drain_store(lje * (l2_n // half))
+
+                        if n_inner and n_inner < n_per_seg:
+                            # G follow-up (2026-12-25): the column sweep as nested loops (n_per_seg / n_inner outer x
+                            # n_inner inner), so no single loop reaches the 8+ trips that hang with mlir-air 6746658f
+                            assert n_per_seg % n_inner == 0
+                            for no in air.sequential(n_per_seg // n_inner):
+                                for ni in air.sequential(n_inner):
+                                    column_block(no * n_inner + ni)
+                        else:
+                            for nj in air.sequential(n_per_seg):
+                                column_block(nj)
                     else:
                         n_outer = lj * herd_n
                         zero_herd()

@@ -65,7 +65,7 @@ def rope_inputs(mm, M, KP, N):
     return a, packed
 
 
-def worker(kind, case, d, n_per_seg, compile_only):
+def worker(kind, case, d, n_per_seg, compile_only, n_inner=None):
     import numpy as np
     from ml_dtypes import bfloat16
     M, K, N, epi = CASES[case]
@@ -83,7 +83,7 @@ def worker(kind, case, d, n_per_seg, compile_only):
     if ares:
         blocks = N // (TN * HERD_N)
         nps = max(x for x in range(1, min(n_per_seg, blocks) + 1) if blocks % x == 0)
-        kw.update(a_resident=True, n_per_seg=nps)
+        kw.update(a_resident=True, n_per_seg=nps, n_inner=n_inner)
     tk2 = K if ares else (128 if epi == "rope_a" else TK2)  # the default rope_a kernel uses tk2 128
     module = mm.build_module(M, K, N, TM, tk2, TK1, TN, HERD_M, HERD_N, **kw)
     (d / "air.mlir").write_text(str(module))
@@ -91,7 +91,7 @@ def worker(kind, case, d, n_per_seg, compile_only):
                     instance_name="matmul_bf16_x_bfp16", n_perf_iters=10, n_warmup_iters=3)
     t0 = time.time()
     art = be.compile(module)
-    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg")}
+    r = {"compile_s": round(time.time() - t0, 1), "n_per_seg": kw.get("n_per_seg"), "n_inner": kw.get("n_inner")}
     if compile_only:
         return r
     if epi == "rope_a":
@@ -122,12 +122,14 @@ def main():
                     help="cap on column blocks per segment (largest divisor of the case's block count <= cap). At 8+ trips "
                          "hang (ERT timeout): 16 trips also get an A-slab lock sized for one trip (8 instead of 128); 8 trips get "
                          "the right lock (64) and still hang. 2-6 trips run bit-identical")
+    ap.add_argument("--n-inner", type=int, default=None,
+                    help="split the column sweep into nested loops of n_inner (G follow-up: 16 blocks as 4 x 4)")
     ap.add_argument("--compile-only", action="store_true", help="build the ares kernels only, no NPU")
     ap.add_argument("--worker", nargs=3, metavar=("KIND", "CASE", "DIR"))
     a = ap.parse_args()
     if a.worker:  # settings come from this process's own arguments, which the parent passes explicitly
         kind, case, d = a.worker[0], a.worker[1], Path(a.worker[2])
-        r = worker(kind, case, d, a.n_per_seg, a.compile_only)
+        r = worker(kind, case, d, a.n_per_seg, a.compile_only, a.n_inner)
         (d / "ms.json").write_text(json.dumps(r))
         return 0
     import numpy as np
@@ -142,6 +144,7 @@ def main():
             t0 = time.time()
             cmd = [sys.executable, __file__, "--worker", kind, case, str(d)]
             cmd += ["--n-per-seg", str(a.n_per_seg)] + (["--compile-only"] if a.compile_only else [])
+            cmd += ["--n-inner", str(a.n_inner)] if a.n_inner else []
             p = subprocess.run(cmd, capture_output=True, text=True)
             d.mkdir(parents=True, exist_ok=True)
             (d / "worker.log").write_text(p.stdout + p.stderr)
