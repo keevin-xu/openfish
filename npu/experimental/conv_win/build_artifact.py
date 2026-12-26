@@ -32,6 +32,8 @@ ap.add_argument("--tile-k-l2", type=int, default=256)
 ap.add_argument("--conv-x", default=None, help="J (conv_win): tpad,c,s,tout -- A is the padded conv input X, windows read by the DMA")
 args = ap.parse_args()
 CX = tuple(int(v) for v in args.conv_x.split(",")) if args.conv_x else None
+if CX:  # nn_npu binds each launch's chunks as a pool sub-buffer (4 KB-aligned offsets)
+    assert (args.m // CX[3]) * CX[0] * CX[1] * 2 % 4096 == 0, "conv_x: a launch's chunks must be a multiple of 4 KB"
 
 TILE = dict(tile_m=64, tile_k_l2=args.tile_k_l2, tile_k_l1=32, tile_n=args.tile_n, herd_m=8, herd_n=args.herd_n)
 M, K, N = args.m, args.k, args.n
