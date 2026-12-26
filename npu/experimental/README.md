@@ -438,10 +438,10 @@ s** in total. Matching each wait against the iGPU kernels and copies inside it (
 |---|---|---|
 | conv | torch im2col, pad and bf16 cast (`direct_copy`) | 0.39 |
 | conv | `nn_npu` copy of the input into staging | 0.07 |
-| wqkv | staging copy 0.14 + 2-D copy into the rope-extended A rows 0.04 | 0.20 |
+| wqkv | copy of the result out of staging for attention (output side) 0.14 + 2-D copy into the rope-extended A rows 0.04 | 0.20 |
 | out_proj | staging copy of the attention output (attention itself finished earlier) | 0.16 |
 | norm1 + norm2 | torch copies building the `[x \| y]` rows | 0.13 |
-| crf, fc1 | staging copy (crf), input cast (fc1) | 0.06 |
+| crf, fc1 | copy of the result out of staging (crf, output side), input cast (fc1) | 0.06 |
 
 None of N-Q is Z: N, O and Q remove work, and only P's second option hides work behind the NPU, locally inside conv.
 Caveat from R60: removed copies only pay if they are on the critical path. These are measured inside NPU waits, so they
@@ -450,25 +450,35 @@ should be, but the end-to-end gain can still come in below the trace number.
 | # | change | kind | est. saving | notes |
 |---|---|---|---|---|
 | N | Producers write straight into NPU-visible pool memory (L extended to the ops it did not cover) | TxModel / CRFModel hooks (`HAVE_NPU`) + nn_npu; kernels unchanged | ~0.4 s | should stay bit-identical |
-| O | One-off staging stalls: find the ~100 ms cost, then share or pre-allocate staging | small test, then nn_npu | up to ~1 s on 50 reads | fixed cost per run, not per read |
+| O | One-off staging stalls: one NPU-visible arena for the whole run instead of on-demand allocations | small test, then nn_npu pool | 0.1-0.9 s on 50 reads | fixed cost per run, not per read; the test decides the range |
 | P | conv's im2col prep: overlap it with the NPU (or remove it, J) | `conv1d_npu` + nn_npu start / wait split | up to 0.39 s | bit-identical; J is the kernel alternative |
 | Q | norm `[x \| y]` rows: no torch copies to build them | kernel input change or producers writing into the halves | ~0.13 s | smallest; after N |
 
-Suggested order: N first (largest steady-state item, proven pattern), O's small test alongside it, then P, then Q.
+Suggested order: O's small test first (cheap; decides whether the arena is touched at setup), N and the arena
+(together, or the arena right after N), then P, then Q.
 
 ### N — producers write straight into NPU-visible memory
 
 L step 1 put the ff and norm hand-offs in `npu_shared_alloc` pool memory, so those NPU launches bind the tensor in place.
-The ops it did not cover still get their input copied into a call-sized pool staging buffer by the in-flight path,
-inside the NPU's wait. N allocates those producer outputs in the pool, so the copy disappears:
+The ops it did not cover still go through the in-flight path's call-sized pool staging buffer: the iGPU copies an
+ordinary torch input into it before the launches, or copies the result out of it to an ordinary torch tensor after
+them (output side: the consumer is an iGPU op). Both copies happen while the NPU is idle. N allocates those tensors in
+the pool instead (`npu_shared_cast` / `npu_shared_empty`, wrapped with `torch::from_blob`), so nn_npu binds them in
+place and the copy disappears. The tensors stay ordinary torch tensors to TxModel; only where their memory lives changes.
 
-- **out_proj** (0.16 s): the contiguous attention output (the reshape after sdp_attn) is written into a pool tensor
-  instead of ordinary torch memory.
-- **wqkv** (0.20 s): wqkv reads A rows extended with the rope-table columns (D, R52), so today's staging buffer has a
-  wider row pitch than the norm output. The norm would write into a pool tensor of `[rows, KA]` with the table columns
-  filled once, so wqkv binds it directly and both the staging copy and the 2-D copy go.
-- **conv** (0.07 s): the bf16 im2col matrix is cast into a pool tensor (`npu_shared_cast`, as fc1's input already is).
-- **crf** (~0.04 s): its input in the pool.
+Split of the copies by side (same trace):
+
+| op | copy | side | s | change |
+|---|---|---|---|---|
+| out_proj | attention output -> staging | input | 0.164 | `linear_maybe_npu`: cast the input with `npu_shared_cast` instead of `x.to(kBFloat16).contiguous()` |
+| wqkv | NPU result -> torch tensor read by attention | output | 0.144 | `linear_maybe_npu`: bf16 output in the pool also when the consumer is on the iGPU |
+| crf | NPU result -> torch tensor read by the CRF decode | output | 0.042 | same as wqkv |
+| conv | bf16 im2col matrix -> staging | input | 0.055 | `conv1d_npu`: `npu_shared_cast` for the bf16 A |
+| wqkv | input -> rope-extended staging rows (2-D copy) | input | 0.040 | left out: the staging rows are wider than the input (rope-table columns, D / R52) |
+
+About 0.40 s in total. Behind a switch (e.g. `OPENFISH_NPU_CHAIN=2`) for an A/B with one binary. Risk: pool memory is
+uncached, so iGPU consumers that now read it directly (wqkv's output cast before attention, the CRF decode) may get
+slower; fc1's input cast already writes pool memory cheaply, reads at these sizes are not measured.
 
 Same values, same kernels, so basecalls should stay identical. Check: the 50-read run, plus a trace to confirm the waits
 shrink.
@@ -480,10 +490,36 @@ that was just allocated with `hipExtMallocWithFlags`. They fall on the first cal
 out_proj calls in batch 0, and one conv + one addrmsnorm in batch 1 (likely a new size for the smaller last batch). It
 is ~6% of the 50-read benchmark but a fixed cost, so long runs absorb it.
 
-Not yet known: whether the cost is the iGPU's first touch of new uncached memory or the dma-buf export / XRT import. A
-small standalone test (allocate, optionally export + import, then time the first `hipMemcpyAsync`) tells which. The fix
-is then fewer allocations (one staging pool shared by all ops, reused across calls and batches) or allocating and
-touching them at setup.
+Why it happens: the NPU-visible memory grew one step at a time, not by design. B1 gave every kernel its own shared
+buffers, L step 1 added the `npu_shared_alloc` pool (entries reused by size, best fit within 2x), and the in-flight path
+added call-sized staging buffers (`inflight_staging`). Each new size is allocated (`hipExtMallocWithFlags`), exported
+as a dma-buf and imported into XRT the first time it is needed, in the middle of the first batch.
+
+**Fix: one arena for the whole run.**
+- At startup: one large uncached allocation, exported and imported into XRT once.
+- Every pool tensor and staging buffer is an offset in it, bound per launch as an XRT sub-buffer
+  (`xrt::bo(parent, size, offset)`, ~0.1 us, `test/subrange_bo_test.cpp`, R60). 4 KiB-aligned ranges.
+- A free-list allocator behind the existing calls (`npu_shared_alloc` / `npu_shared_free`, the staging allocation), so
+  no call site changes. Ranges are released in any order (torch `from_blob` deleters), so not a bump allocator.
+  Reusing a range at once is safe for the reason the pool already relies on: every NPU launch waits for all queued
+  iGPU work first.
+- Size: the peak pool use depends on the batch size (128 chunks x T for SUP); computed from the config, or today's
+  peak measured once plus headroom. If it runs out, fall back to today's on-demand path. Memory is not a constraint
+  (peak RSS of the whole run 1.8 GB).
+
+Works with N: N decides which tensors live in NPU-visible memory, the arena how that memory is provided, so N's new
+pool tensors add no stalls of their own.
+
+**First, a small standalone test** (allocate, optionally export + import, then time the first `hipMemcpyAsync`, for a
+few sizes). It decides how much the arena gains on the 50-read benchmark (16.77 s; stalls ~0.99 s):
+- cost per allocation / import: one arena pays it once (~0.1 s), **~0.9 s saved** (-> ~15.9 s);
+- cost per page on first touch: the arena has to be touched once, proportional to its size, and the model loads
+  inside the first batch, so that still counts in inference time; the gain is only what bulk touching saves over ~10
+  separate stalls, **~0.1-0.3 s**.
+
+Either way it is a fixed cost per run: ~6% of the 50-read benchmark, well under 1% of a run of thousands of reads. N
+(~0.4 s per 50 reads, growing with the read count) is the bigger item for throughput; the arena is cheap and matters
+most for the benchmark number.
 
 ### P — conv's im2col prep
 
