@@ -604,4 +604,8 @@ in steady state (ff -0.36, wqkv -0.16, norms +0.17), most of it eaten in a 50-re
 loads +0.3 s, first-touch stalls on the new buffers). Details: `norm_pack/NOTES.md`.
 Switch: OPS `addrmspack,fc1_rg,wqkv_rg` + the three artifact folders (NOTES). Promotion would be: kernels into
 `kernels/` + build_artifacts.sh, default.env, default binaries rebuilt (they predate the nn_npu / TxModel changes).
+Off / on pair, same binary (`2026-12-26_085444_exp-normpack_off`, `_085507_exp-normpack_on`): both identical; over the
+stages it touches ff -0.38, mm -0.09, norm1 + norm2 +0.46 s -> ~0 net at 50 reads (the off run also had a one-off 3 s
+norm1 stall on the default path). Not promoted: worth it only once its one-off costs (three kernel loads, first-touch
+on the new buffers) are gone, or on longer runs.
 
