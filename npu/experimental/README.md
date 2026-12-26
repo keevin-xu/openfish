@@ -592,3 +592,16 @@ before waiting for slice b's GEMM. Basecalls 50/50 identical.
 - conv's NPU kernel time rose (1.29 -> 1.48 s untraced A/B, 1.23 -> 1.31 s traced), possibly DDR contention with the
   concurrent iGPU copies. Net: no gain (A/B conv_stack 2.23 -> 2.43 s).
 - Kept behind the switch (off by default). The start / wait API is reusable (e.g. for Z).
+
+## I, part 2 — the fused norm writes packed bfp16 A for fc1 / wqkv (2026-12-26, R72; not promoted)
+
+`experimental/norm_pack`: addrmsnorm also writes its output rows as packed bfp16 blocks (the GEMMs' own conversion) in
+row-group order; fc1 (op `fc1_rg`) and the next layer's wqkv (`wqkv_rg`, rope table kept in a persistent A buffer)
+read them and skip their in-kernel A conversion; wqkv's 2-D input copy and fc1's input cast go away too. Kernel check:
+norm output, fc1 and wqkv outputs **bit-identical**; fc1 1.13x, wqkv 1.09x, norm +15%. slorado
+(`2026-12-26_075740_exp-normpack_50`): basecalls **50/50 identical**, 16.03 s (R70 16.15); traced: ~-0.36 s per run
+in steady state (ff -0.36, wqkv -0.16, norms +0.17), most of it eaten in a 50-read run by one-offs (three more kernel
+loads +0.3 s, first-touch stalls on the new buffers). Details: `norm_pack/NOTES.md`.
+Switch: OPS `addrmspack,fc1_rg,wqkv_rg` + the three artifact folders (NOTES). Promotion would be: kernels into
+`kernels/` + build_artifacts.sh, default.env, default binaries rebuilt (they predate the nn_npu / TxModel changes).
+

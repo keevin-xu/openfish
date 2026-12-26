@@ -2427,6 +2427,7 @@ void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint6
 // producer's (addrmsnorm_npu_dev_xy_pack). One per (op, rows), never freed. The rope table must be set first.
 void *npu_gemm_rg_buffer(const char *op, uint64_t rows, uint64_t K, uint64_t N) {
     std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE(npu_trace_name(op));  // its hip_sync (ph:wait_igpu) nests under the op, as the profiler tree expects
     try {
         static std::map<std::pair<std::string, uint64_t>, void *> bufs;
         const auto key = std::make_pair(std::string(op), rows);
