@@ -117,6 +117,11 @@ void openfish_linear_npu_dev_packed(const char *op, const void *in, void *out, c
                                     uint64_t in_dim, uint64_t out_dim) {
     linear_npu_dev_packed(op, in, out, weight, n_rows, in_dim, out_dim);
 }
+void openfish_linear_npu_dev_bf16_start(const char *op, const uint16_t *in, uint16_t *out, const float *weight,
+                                        uint64_t n_rows, uint64_t in_dim, uint64_t out_dim) {
+    linear_npu_dev_bf16_start(op, in, out, weight, n_rows, in_dim, out_dim);
+}
+void openfish_linear_npu_dev_wait(const char *op) { linear_npu_dev_wait(op); }
 void *openfish_npu_shared_alloc(uint64_t bytes) { return npu_shared_alloc(bytes); }
 void openfish_npu_shared_free(void *p) { npu_shared_free(p); }
 void openfish_addrmsnorm_npu_dev_xy(float alpha, const uint16_t *xy, const float *weight, uint16_t *out, uint64_t n_rows,

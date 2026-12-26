@@ -237,6 +237,12 @@ void openfish_linear_npu_dev_bf16(const char *op, const uint16_t *in, uint16_t *
 // openfish_linear_npu_dev_bf16 refuses such kernels.
 void openfish_linear_npu_dev_packed(const char *op, const void *in, void *out, const float *weight, uint64_t n_rows,
                                     uint64_t in_dim, uint64_t out_dim);
+// openfish_linear_npu_dev_bf16 in two halves (OPENFISH_NPU_INFLIGHT=1 only): _start returns once the NPU runs the
+// launches, _wait waits for them and finishes the call (output copies included). In between, the caller may queue iGPU
+// work that does not touch in / out (e.g. the next call's input). One started call per op at a time.
+void openfish_linear_npu_dev_bf16_start(const char *op, const uint16_t *in, uint16_t *out, const float *weight,
+                                        uint64_t n_rows, uint64_t in_dim, uint64_t out_dim);
+void openfish_linear_npu_dev_wait(const char *op);
 // Chained NPU buffers (L): iGPU memory the NPU can address directly. A zero-copy NPU op whose input or output rows lie
 // in such memory (whole launch ranges: size it to a multiple of the ops' launch rows, 65536 covers all of SUP's) reads /
 // writes them in place instead of copying through its own buffers. Freed memory is reused by later allocations.

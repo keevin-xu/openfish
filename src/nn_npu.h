@@ -57,6 +57,11 @@ void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, con
 // the same for a GEMM with packed bfp16 activations (npu_gemm_packed != 0): dx / dout are bf16 rows or packed bytes
 void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const float *weight, uint64_t rows, uint64_t K,
                            uint64_t N);
+// P: linear_npu_dev_bf16 in two halves (OPENFISH_NPU_INFLIGHT=1 only): _start returns once the launches run, _wait
+// waits for them and finishes the call. The caller may queue iGPU work in between that does not touch dx / dout.
+void linear_npu_dev_bf16_start(const char *op, const uint16_t *dx, uint16_t *dout, const float *weight, uint64_t rows,
+                               uint64_t K, uint64_t N);
+void linear_npu_dev_wait(const char *op);
 // L: NPU-visible iGPU memory for tensors handed from one NPU op to the next; zero-copy ops bind such inputs / outputs
 // in place (whole launch ranges, so size them to a multiple of the ops' launch rows)
 void *npu_shared_alloc(uint64_t bytes);

@@ -1603,26 +1603,68 @@ inflight_run_t &inflight_get(inflight_t &inf, xrt::ext::kernel &kernel, const vo
 // Start every launch (its input synced right before its start), wait them in order (each output synced after its
 // wait), then one stale-output guard check over every launch's output tail (armed by the caller before its hip_sync).
 // The trace's "ph:npu_run" covers the whole span, syncs included (they overlap the NPU running earlier launches).
-void inflight_execute(const std::vector<inflight_run_t *> &rs, uint64_t c_bytes, uint64_t elem_bytes, const std::string &what,
-                      npu_stats_t &stats) {
-    {
-        TRACE_SCOPE("ph:npu_run");
-        const bool sync = inflight_bo_sync();
-        for (inflight_run_t *r : rs) {
-            if (sync) r->a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-            r->run.start();
-        }
-        for (inflight_run_t *r : rs) {
-            if (r->run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
-                throw std::runtime_error(what + " launch timed out after 60 s");
-            }
-            if (sync) r->c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        }
+void inflight_start(const std::vector<inflight_run_t *> &rs) {
+    const bool sync = inflight_bo_sync();
+    for (inflight_run_t *r : rs) {
+        if (sync) r->a.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        r->run.start();
     }
+}
+void inflight_wait(const std::vector<inflight_run_t *> &rs, const std::string &what) {
+    const bool sync = inflight_bo_sync();
+    for (inflight_run_t *r : rs) {
+        if (r->run.wait2(std::chrono::milliseconds(60000)) == std::cv_status::timeout) {
+            throw std::runtime_error(what + " launch timed out after 60 s");
+        }
+        if (sync) r->c.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    }
+}
+void inflight_guard(const std::vector<inflight_run_t *> &rs, uint64_t c_bytes, uint64_t elem_bytes, npu_stats_t &stats) {
     std::vector<shared_buf_t *> outs;
     for (inflight_run_t *r : rs) outs.push_back(&r->c);
     guard_wait_dev(outs, c_bytes, elem_bytes, stats);
     stats.inflight += rs.size();
+}
+void inflight_execute(const std::vector<inflight_run_t *> &rs, uint64_t c_bytes, uint64_t elem_bytes, const std::string &what,
+                      npu_stats_t &stats) {
+    {
+        TRACE_SCOPE("ph:npu_run");
+        inflight_start(rs);
+        inflight_wait(rs, what);
+    }
+    inflight_guard(rs, c_bytes, elem_bytes, stats);
+}
+
+// P (experimental README): a GEMM call started by linear_npu_dev_bf16_start, finished by linear_npu_dev_wait. Between
+// the two the NPU runs while the caller queues iGPU work (e.g. the next call's input prep). One per op at a time.
+struct pending_call_t {
+    bool active = false;
+    npu_stats_t *stats = nullptr;
+    std::vector<inflight_run_t *> rs;
+    std::vector<char> c_in;
+    uint8_t *doutb = nullptr, *sc = nullptr;
+    uint64_t rows = 0, m = 0, c_row = 0, c_bytes = 0, eb = 0, launches = 0, on = 0;
+    clock_type::time_point t1, t2;
+};
+std::map<std::string, pending_call_t> g_pending;
+
+// Output copies out of staging, hip_sync, stats: the end of every in-flight call.
+void inflight_finish(pending_call_t &p, clock_type::time_point t3) {
+    npu_stats_t &stats = *p.stats;
+    TRACE_PUSH("ph:out");
+    for (uint64_t l = 0; l < p.launches; ++l) {
+        const uint64_t begin = l * p.m, count = std::min(p.m, p.rows - begin);
+        if (!p.c_in[l]) hip_copy_async(p.doutb + begin * p.c_row, p.sc + l * p.c_bytes, count * p.c_row);
+    }
+    TRACE_POP();
+    hip_sync();
+    stats.t_in += std::chrono::duration<double>(p.t2 - p.t1).count();
+    stats.t_kernel += std::chrono::duration<double>(t3 - p.t2).count();
+    stats.t_out += seconds_since(t3);
+    stats.calls += 1;
+    stats.launches += p.launches;
+    stats.zc_launches += p.launches;
+    stats.elements += p.rows * p.on;
 }
 
 }  // namespace
@@ -1649,7 +1691,7 @@ static std::vector<uint16_t> rope_a_ext(const char *op, const gemm_kernel_t &g, 
 // out[rows, N] = x[rows, K] @ weight[N, K].T with x (bf16) and out (Out) in iGPU memory.
 template <typename Out>
 static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const float *weight, uint64_t rows, uint64_t K,
-                            uint64_t N, bool packed_io = false) {
+                            uint64_t N, bool packed_io = false, bool start_only = false) {
     std::lock_guard<std::mutex> guard(g_mutex);
     TRACE_SCOPE(npu_trace_name(op));
     try {
@@ -1682,6 +1724,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         const uint8_t *dxb = reinterpret_cast<const uint8_t *>(dx);
         uint8_t *doutb = reinterpret_cast<uint8_t *>(dout);
         const uint64_t m = g.m, ON = g.out_n, eb = g.pack_out ? 1 : sizeof(Out), a_bytes = m * a_row, c_bytes = m * c_row;
+        if (start_only && !inflight_on()) throw std::runtime_error("start / wait needs OPENFISH_NPU_INFLIGHT=1");
+        if (start_only && g_pending[op].active) throw std::runtime_error("start: the previous call was not waited for");
         if (inflight_on()) {  // every launch on its own cached run, all in flight (experimental/launch_overhead)
             if (ropea && (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows)) {
                 throw std::runtime_error("rope_a: rows (" + std::to_string(rows) + ") and m must be multiples of lut_rows");
@@ -1750,22 +1794,25 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_POP();
             hip_sync();
             auto t2 = clock_type::now();
-            inflight_execute(rs, c_bytes, eb, op, stats);
-            auto t3 = clock_type::now();
-            TRACE_PUSH("ph:out");
-            for (uint64_t l = 0; l < launches; ++l) {
-                const uint64_t begin = l * m, count = std::min(m, rows - begin);
-                if (!c_in[l]) hip_copy_async(doutb + begin * c_row, sc + l * c_bytes, count * c_row);
+            pending_call_t pc;
+            pc.stats = &stats;
+            pc.c_in = c_in;
+            pc.doutb = doutb;
+            pc.sc = sc;
+            pc.rows = rows, pc.m = m, pc.c_row = c_row, pc.c_bytes = c_bytes, pc.eb = eb, pc.launches = launches, pc.on = ON;
+            pc.t1 = t1, pc.t2 = t2;
+            if (start_only) {  // the caller finishes it with linear_npu_dev_wait(op)
+                {
+                    TRACE_SCOPE("ph:npu_run");
+                    inflight_start(rs);
+                }
+                pc.rs = rs;
+                pc.active = true;
+                g_pending[op] = std::move(pc);
+                return;
             }
-            TRACE_POP();
-            hip_sync();
-            stats.t_in += std::chrono::duration<double>(t2 - t1).count();
-            stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
-            stats.t_out += seconds_since(t3);
-            stats.calls += 1;
-            stats.launches += launches;
-            stats.zc_launches += launches;
-            stats.elements += rows * ON;
+            inflight_execute(rs, c_bytes, eb, op, stats);
+            inflight_finish(pc, clock_type::now());
             return;
         }
         shared_ensure(g.zc_a, g.device, a_bytes);
@@ -1917,6 +1964,29 @@ void linear_npu_dev_bf16(const char *op, const uint16_t *dx, uint16_t *dout, con
 void linear_npu_dev_packed(const char *op, const void *dx, void *dout, const float *w, uint64_t rows, uint64_t K,
                            uint64_t N) {
     linear_dev_impl(op, static_cast<const uint16_t *>(dx), static_cast<uint16_t *>(dout), w, rows, K, N, true);
+}
+void linear_npu_dev_bf16_start(const char *op, const uint16_t *dx, uint16_t *dout, const float *w, uint64_t rows,
+                               uint64_t K, uint64_t N) {
+    linear_dev_impl(op, dx, dout, w, rows, K, N, false, true);
+}
+void linear_npu_dev_wait(const char *op) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE(npu_trace_name(op));
+    try {
+        auto it = g_pending.find(op);
+        if (it == g_pending.end() || !it->second.active) throw std::runtime_error("wait: no call started");
+        pending_call_t &p = it->second;
+        {
+            TRACE_SCOPE("ph:npu_run");
+            inflight_wait(p.rs, op);
+        }
+        inflight_guard(p.rs, p.c_bytes, p.eb, *p.stats);
+        inflight_finish(p, clock_type::now());
+        p.active = false;
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("NPU %s wait: %s", op, e.what());
+        exit(EXIT_FAILURE);
+    }
 }
 
 void *npu_shared_alloc(uint64_t bytes) {
@@ -2259,6 +2329,10 @@ void linear_npu_dev_bf16(const char *, const uint16_t *, uint16_t *, const float
 void linear_npu_dev_packed(const char *, const void *, void *, const float *, uint64_t, uint64_t, uint64_t) {
     zerocopy_unavailable();
 }
+void linear_npu_dev_bf16_start(const char *, const uint16_t *, uint16_t *, const float *, uint64_t, uint64_t, uint64_t) {
+    zerocopy_unavailable();
+}
+void linear_npu_dev_wait(const char *) { zerocopy_unavailable(); }
 void *npu_shared_alloc(uint64_t) {
     zerocopy_unavailable();
     return nullptr;
