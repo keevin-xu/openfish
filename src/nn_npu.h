@@ -51,6 +51,8 @@ uint64_t npu_gemm_rope_rows(const char *op, uint64_t K, uint64_t N);
 int npu_gemm_packed(const char *op, uint64_t K, uint64_t N);
 // I part 2: blocks per row group of op's row-group packed A (a_rg * 9 bytes per row), else 0
 uint64_t npu_gemm_a_rg(const char *op, uint64_t K, uint64_t N);
+// J: op's GEMM reads conv windows from the padded input X: geom = {tpad, c, s, tout, m}, returns 1; else 0
+int npu_gemm_conv_x(const char *op, uint64_t K, uint64_t N, uint64_t *geom);
 void npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, const float *weight, uint64_t rows, uint64_t K,
                              uint64_t N);

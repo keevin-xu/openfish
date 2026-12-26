@@ -105,6 +105,9 @@ int openfish_npu_gemm_packed(const char *op, uint64_t in_dim, uint64_t out_dim) 
 uint64_t openfish_npu_gemm_a_rg(const char *op, uint64_t in_dim, uint64_t out_dim) {
     return npu_gemm_a_rg(op, in_dim, out_dim);
 }
+int openfish_npu_gemm_conv_x(const char *op, uint64_t in_dim, uint64_t out_dim, uint64_t *geom) {
+    return npu_gemm_conv_x(op, in_dim, out_dim, geom);
+}
 void openfish_npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols) {
     npu_gemm_set_rope_table(op, table, rows, cols);
 }

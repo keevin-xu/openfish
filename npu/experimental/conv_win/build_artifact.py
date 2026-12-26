@@ -29,7 +29,9 @@ ap.add_argument("--out-dir", required=True)
 ap.add_argument("--tile-n", type=int, default=128)
 ap.add_argument("--herd-n", type=int, default=4)
 ap.add_argument("--tile-k-l2", type=int, default=256)
+ap.add_argument("--conv-x", default=None, help="J (conv_win): tpad,c,s,tout -- A is the padded conv input X, windows read by the DMA")
 args = ap.parse_args()
+CX = tuple(int(v) for v in args.conv_x.split(",")) if args.conv_x else None
 
 TILE = dict(tile_m=64, tile_k_l2=args.tile_k_l2, tile_k_l1=32, tile_n=args.tile_n, herd_m=8, herd_n=args.herd_n)
 M, K, N = args.m, args.k, args.n
@@ -38,7 +40,7 @@ assert not registry or M * K * N >= 4e9, "fused-cast is the registry choice only
 for c in (M % (TILE["tile_m"] * TILE["herd_m"]), K % TILE["tile_k_l2"], N % (TILE["tile_n"] * TILE["herd_n"])):
     assert c == 0, f"illegal tiling for {M}x{K}x{N}"
 
-tag = "" if registry else f"_tn{TILE['tile_n']}_h{TILE['herd_m']}x{TILE['herd_n']}_k2{TILE['tile_k_l2']}"
+tag = ("" if registry else f"_tn{TILE['tile_n']}_h{TILE['herd_m']}x{TILE['herd_n']}_k2{TILE['tile_k_l2']}") + ("_win" if CX else "")
 build = KDIR / f"build_{args.mmul}_m{M}_k{K}_n{N}{tag}"
 mk = subprocess.run(["make", "-s", "-n", "-C", str(KDIR), "compile-kernel", f"TILE_M={TILE['tile_m']}",
                      f"TILE_N={TILE['tile_n']}", f"TILE_K_L1={TILE['tile_k_l1']}", f"TILE_K_L2={TILE['tile_k_l2']}"],
@@ -55,7 +57,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 import run as gemm  # noqa: E402
 
 module = gemm.build_module_gemm_cast(M, K, N, TILE["tile_m"], TILE["tile_k_l2"], TILE["tile_k_l1"], TILE["tile_n"],
-                                     TILE["herd_m"], TILE["herd_n"], arch="aie2p")
+                                     TILE["herd_m"], TILE["herd_n"], arch="aie2p", **({"conv_x": CX} if CX else {}))
 backend = XRTBackend(target_device="npu2", omit_while_true_loop=False, runtime_loop_tiling_sizes=[2, 2],
                      stack_size=2048, output_format="elf", instance_name="gemm_cast_bf16")
 artifact = backend.compile(module)
@@ -68,6 +70,7 @@ manifest = {
     "kernel": "gemm_bf16", "method": "fused-cast", "mmul": args.mmul, "file": name, "format": "elf",
     "kernel_name": artifact.kernel, "m": M, "k": K, "n": N, **{k: v for k, v in TILE.items() if k.startswith("tile")},
     "herd": f"{TILE['herd_m']}x{TILE['herd_n']}", "args": "A_bf16,B_bf16,C_f32,C_bf16",
+    **({"conv_x": args.conv_x, "a_layout": "X [m / tout, tpad, c] bf16 (padded, time-major); K = tap * c + channel"} if CX else {}),
     "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
 }
 (out / f"gemm_k{K}_n{N}.json").write_text(json.dumps(manifest, indent=2) + "\n")

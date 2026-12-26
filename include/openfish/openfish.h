@@ -230,6 +230,10 @@ uint64_t openfish_npu_gemm_rope_rows(const char *op, uint64_t in_dim, uint64_t o
 int openfish_npu_gemm_packed(const char *op, uint64_t in_dim, uint64_t out_dim);
 // I part 2: op's GEMM reads packed A in row-group order ([n_rows / 8, a_rg, 72] bytes): a_rg, else 0
 uint64_t openfish_npu_gemm_a_rg(const char *op, uint64_t in_dim, uint64_t out_dim);
+// J: op's GEMM (a conv layer's K x N) reads each output row's window from the conv input X itself, [chunks, tpad, c]
+// bf16, time-major, zero-padded, K in [tap][channel] order: geom = {tpad, c, stride, tout, m}, returns 1; else 0. The
+// zero-copy call then takes X in place of A (n_rows = chunks * tout; launches of m rows = m / tout whole chunks).
+int openfish_npu_gemm_conv_x(const char *op, uint64_t in_dim, uint64_t out_dim, uint64_t *geom);
 void openfish_npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void openfish_linear_npu_dev_bf16_f32(const char *op, const uint16_t *in, float *out, const float *weight, uint64_t n_rows,
                                       uint64_t in_dim, uint64_t out_dim);

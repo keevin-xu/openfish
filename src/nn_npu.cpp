@@ -335,6 +335,9 @@ struct gemm_kernel_t {
     // I part 2 (experimental/norm_pack): a_bfp16 with A in row-group order, [rows / 8, a_rg, 72] bytes (a_rg * 9 bytes
     // per row), written by addrmsnorm_pack; rope_a then carries its table tile bytes in blocks k / 8 .. a_rg - 1
     uint64_t a_rg = 0;
+    // J (experimental/conv_win): A is the padded time-major conv input X [chunks, tpad, c] and the kernel reads each
+    // output row's window from it (manifest conv_x "tpad,c,s,tout"); a launch covers m / tout whole chunks
+    uint64_t cx_tpad = 0, cx_c = 0, cx_s = 0, cx_tout = 0;
     uint64_t tile_m = 0;
     xrt::device device;
     xrt::elf elf;
@@ -374,6 +377,13 @@ struct gemm_kernel_t {
         a_bfp16 = json.find("\"a_bfp16\"") != std::string::npos;
         b_pairs = json.find("\"b_pairs\"") != std::string::npos;
         if (json.find("\"a_rg_blocks\"") != std::string::npos) a_rg = std::stoull(manifest_field(json, "a_rg_blocks"));
+        if (json.find("\"conv_x\"") != std::string::npos) {
+            if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lu,%lu,%lu,%lu", (unsigned long *)&cx_tpad,
+                            (unsigned long *)&cx_c, (unsigned long *)&cx_s, (unsigned long *)&cx_tout) != 4 ||
+                !cx_tout || m % cx_tout) {
+                throw std::runtime_error("manifest conv_x: \"tpad,c,s,tout\" with m a multiple of tout");
+            }
+        }
         if (json.find("\"tile_m\"") != std::string::npos) tile_m = std::stoull(manifest_field(json, "tile_m"));
         if (method == "bfp16w") {
             tile_n = std::stoull(manifest_field(json, "tile_n"));
@@ -1417,6 +1427,22 @@ uint64_t npu_gemm_a_rg(const char *op, uint64_t K, uint64_t N) {
     }
 }
 
+// J: op's K x N GEMM reads conv windows from X (manifest conv_x): fills {tpad, c, s, tout, m} and returns 1, else 0.
+int npu_gemm_conv_x(const char *op, uint64_t K, uint64_t N, uint64_t *geom) {
+    try {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        if (json.find("\"conv_x\"") == std::string::npos) return 0;
+        unsigned long v[4];
+        if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lu,%lu,%lu,%lu", &v[0], &v[1], &v[2], &v[3]) != 4) return 0;
+        for (int i = 0; i < 4; ++i) geom[i] = v[i];
+        geom[4] = std::stoull(manifest_field(json, "m"));
+        return 1;
+    } catch (const std::exception &e) {
+        return 0;
+    }
+}
+
 // rope_a: the [rows, cols] fp32 table of [cos | sin] (row = position) for op's fused GEMM, kept as bf16. Set before the
 // first call; written into the kernel's shared A' buffer once.
 std::unordered_map<std::string, std::vector<uint16_t>> g_rope_tables;
@@ -1751,7 +1777,14 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         }
         const uint8_t *dxb = reinterpret_cast<const uint8_t *>(dx);
         uint8_t *doutb = reinterpret_cast<uint8_t *>(dout);
-        const uint64_t m = g.m, ON = g.out_n, eb = g.pack_out ? 1 : sizeof(Out), a_bytes = m * a_row, c_bytes = m * c_row;
+        const uint64_t m = g.m, ON = g.out_n, eb = g.pack_out ? 1 : sizeof(Out), c_bytes = m * c_row;
+        // J: conv_x kernels take whole padded chunks of X per launch (m / tout of them), not m rows of A
+        const bool convx = g.cx_tout != 0;
+        const uint64_t cx_chunk = g.cx_tpad * g.cx_c * sizeof(uint16_t);
+        const uint64_t a_bytes = convx ? m / g.cx_tout * cx_chunk : m * a_row;
+        const auto a_off = [&](uint64_t begin) { return convx ? begin / g.cx_tout * cx_chunk : begin * a_row; };
+        const auto a_cnt = [&](uint64_t count) { return convx ? (count + g.cx_tout - 1) / g.cx_tout * cx_chunk : count * a_row; };
+        if (convx && (rows % g.cx_tout || f32 || ropea)) throw std::runtime_error("conv_x: rows a multiple of tout, bf16 out");
         if (start_only && !inflight_on()) throw std::runtime_error("start / wait needs OPENFISH_NPU_INFLIGHT=1");
         if (start_only && g_pending[op].active) throw std::runtime_error("start: the previous call was not waited for");
         if (inflight_on()) {  // every launch on its own cached run, all in flight (experimental/launch_overhead)
@@ -1768,7 +1801,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             std::vector<char> a_in(launches), c_in(launches);  // range already in a pool tensor (bound in place)
             bool need_a = false, need_c = false;
             for (uint64_t l = 0; l < launches; ++l) {
-                a_in[l] = !ropea_ext && pool_view(dxb + l * m * a_row, a_bytes, nullptr);
+                a_in[l] = !ropea_ext && pool_view(dxb + a_off(l * m), a_bytes, nullptr);
                 c_in[l] = pool_view(doutb + l * m * c_row, c_bytes, nullptr);
                 need_a |= !a_in[l];
                 need_c |= !c_in[l];
@@ -1788,7 +1821,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             for (uint64_t l = 0; l < launches; ++l) {
                 const uint64_t begin = l * m, count = std::min(m, rows - begin);
                 uint8_t *slot = a_in[l] ? nullptr : sa + l * a_bytes;
-                const uint8_t *ap = a_in[l] ? dxb + begin * a_row : slot;
+                const uint8_t *ap = a_in[l] ? dxb + a_off(begin) : slot;
                 uint8_t *cp = c_in[l] ? doutb + begin * c_row : sc + l * c_bytes;
                 bool created = false;
                 inflight_run_t &r = inflight_get(inf, g.kernel, ap, a_bytes, cp, c_bytes, stats, created);
@@ -1811,8 +1844,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                                             m - count);
                     }
                 } else if (slot) {
-                    hip_copy_async(slot, dxb + begin * a_row, count * a_row);
-                    if (count < m) hip_memset_async(slot + count * a_row, 0, (m - count) * a_row);
+                    hip_copy_async(slot, dxb + a_off(begin), a_cnt(count));
+                    if (a_cnt(count) < a_bytes) hip_memset_async(slot + a_cnt(count), 0, a_bytes - a_cnt(count));
                 }
                 guard_arm_dev(r.c, c_bytes);
                 stats.chain_in += a_in[l];
@@ -1871,7 +1904,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_PUSH("ph:in");
             // L: input / output rows already in a pool tensor (whole m-row launch range) -> bind them, no copy
             shared_buf_t va, vc;
-            const bool bind_a = !ropea_ext && pool_view(dxb + begin * a_row, a_bytes, va);
+            const bool bind_a = !ropea_ext && pool_view(dxb + a_off(begin), a_bytes, va);
             const bool bind_c = pool_view(doutb + begin * c_row, c_bytes, vc);
             shared_buf_t &ai = bind_a ? va : g.zc_a, &co = bind_c ? vc : zo;
             g.run.set_arg(0, ai.bo);
@@ -1887,8 +1920,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                                         K * sizeof(uint16_t), m - count);
                 }
             } else {
-                hip_copy_async(g.zc_a.dptr, dxb + begin * a_row, count * a_row);
-                if (count < m) hip_memset_async(bytes_at(g.zc_a, count * a_row), 0, (m - count) * a_row);
+                hip_copy_async(g.zc_a.dptr, dxb + a_off(begin), a_cnt(count));
+                if (a_cnt(count) < a_bytes) hip_memset_async(bytes_at(g.zc_a, a_cnt(count)), 0, a_bytes - a_cnt(count));
             }
             guard_arm_dev(co, c_bytes);
             TRACE_POP();
