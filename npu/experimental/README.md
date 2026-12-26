@@ -572,3 +572,9 @@ attention, crf -> decode). Binaries `~/p0/bin/exp-chain2b`. Basecalls 50/50 iden
   traces), which is R68's conv difference.
 - Left in the waits: conv 0.78 s (im2col prep, P; 5 first-call stalls, O), wqkv 0.16 s (2-D rope-row copy + a
   first-call stall), the norms' `[x | y]` copies 0.14 s (Q).
+
+## Promoted to the default — 2026-12-26 (N, OPENFISH_NPU_CHAIN=2; R70)
+
+`configs/default.env` now sets `OPENFISH_NPU_CHAIN=2`. `~/p0/bin/default` rebuilt at slorado e5feaa1 (rocm-npu
+637022f8); the R63 binaries are in `~/p0/bin/default-2026-12-25-r63/`. Check run `2026-12-26_051311_default_check_r70`:
+basecalls 50/50 identical to R63, inference **16.15 s** (R63 16.77 s).
