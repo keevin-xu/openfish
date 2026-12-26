@@ -343,6 +343,12 @@ def build_module(
     def matmul_bf16(arg0, arg1, arg2):
 
         launch_size = [m // tile_m // herd_m, n // tile_n // herd_n]
+        if conv_x is not None:
+            # openfish J: x = 512-row segment within a chunk, y = chunk (conv has one output-column block), so every
+            # offset is linear in the launch ivs (a floordiv / mod map lowered wrong: the last segment of each
+            # chunk read one output row late, 2026-12-26)
+            assert n == tile_n * herd_n, "conv_x: one output-column block"
+            launch_size = [conv_x[3] // (tile_m * herd_m), m // conv_x[3]]
 
         @launch(operands=[arg0, arg1, arg2], sizes=launch_size)
         def launch_body(
@@ -438,8 +444,19 @@ def build_module(
                         )
                     ],
                 )
-                launch_offset_x = affine_apply(launch_ix_map, [launch_ivx_s])
-                launch_offset_y = affine_apply(launch_iy_map, [launch_ivy_s])
+                if conv_x is None:
+                    launch_offset_x = affine_apply(launch_ix_map, [launch_ivx_s])
+                    launch_offset_y = affine_apply(launch_iy_map, [launch_ivy_s])
+                else:
+                    # output row = chunk * tout + segment * tile_m * herd_m; the only column block is 0
+                    launch_offset_x = affine_apply(
+                        AffineMap.get(0, 2, [AffineExpr.get_add(
+                            AffineExpr.get_mul(AffineSymbolExpr.get(0), AffineConstantExpr.get(tile_m * herd_m)),
+                            AffineExpr.get_mul(AffineSymbolExpr.get(1), AffineConstantExpr.get(conv_x[3])))]),
+                        [launch_ivx_s, launch_ivy_s])
+                    launch_offset_y = affine_apply(
+                        AffineMap.get(0, 1, [AffineExpr.get_mul(AffineSymbolExpr.get(0), AffineConstantExpr.get(0))]),
+                        [launch_ivy_s])
 
                 @herd(
                     name="herd_0",
@@ -513,28 +530,23 @@ def build_module(
                         src_strides=[k * tile_m, tile_k_l2, k, 1],
                       )
                     else:
-                      # segment li: chunk li // spc, first output row (li % spc) * tile_m * herd_m; + this K chunk
-                      spc = tout // (tile_m * herd_m)
+                      # segment x, chunk y, K step i: y * tpad * c + x * tile_m * herd_m * s * c + i * tile_k_l2
                       seg_map = AffineMap.get(
                           0,
-                          2,
+                          3,
                           [
                               AffineExpr.get_add(
                                   AffineExpr.get_add(
+                                      AffineExpr.get_mul(AffineSymbolExpr.get(1), AffineConstantExpr.get(tpad * cx)),
                                       AffineExpr.get_mul(
-                                          AffineExpr.get_floor_div(AffineSymbolExpr.get(0), AffineConstantExpr.get(spc)),
-                                          AffineConstantExpr.get(tpad * cx),
-                                      ),
-                                      AffineExpr.get_mul(
-                                          AffineExpr.get_mod(AffineSymbolExpr.get(0), AffineConstantExpr.get(spc)),
-                                          AffineConstantExpr.get(tile_m * herd_m * sx * cx),
+                                          AffineSymbolExpr.get(0), AffineConstantExpr.get(tile_m * herd_m * sx * cx)
                                       ),
                                   ),
-                                  AffineExpr.get_mul(AffineSymbolExpr.get(1), AffineConstantExpr.get(tile_k_l2)),
+                                  AffineExpr.get_mul(AffineSymbolExpr.get(2), AffineConstantExpr.get(tile_k_l2)),
                               )
                           ],
                       )
-                      x_off = affine_apply(seg_map, [launch_ivx_s, i])
+                      x_off = affine_apply(seg_map, [launch_ivx_s, launch_ivy_s, i])
                       dma_memcpy_nd(
                         l2_a_data,
                         l3_a_data_s,
