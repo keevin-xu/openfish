@@ -450,12 +450,11 @@ should be, but the end-to-end gain can still come in below the trace number.
 | # | change | kind | est. saving | notes |
 |---|---|---|---|---|
 | N | Producers write straight into NPU-visible pool memory (L extended to the ops it did not cover) | TxModel / CRFModel hooks (`HAVE_NPU`) + nn_npu; kernels unchanged | ~0.4 s | should stay bit-identical |
-| O | One-off staging stalls: one NPU-visible arena for the whole run instead of on-demand allocations | small test, then nn_npu pool | 0.1-0.9 s on 50 reads | fixed cost per run, not per read; the test decides the range |
+| O | One-off staging stalls (~10 x ~100 ms at the first use of each new staging buffer) | finding only | - | fix deferred to Y (one arena for the run), far off |
 | P | conv's im2col prep: overlap it with the NPU (or remove it, J) | `conv1d_npu` + nn_npu start / wait split | up to 0.39 s | bit-identical; J is the kernel alternative |
 | Q | norm `[x \| y]` rows: no torch copies to build them | kernel input change or producers writing into the halves | ~0.13 s | smallest; after N |
 
-Suggested order: O's small test first (cheap; decides whether the arena is touched at setup), N and the arena
-(together, or the arena right after N), then P, then Q.
+Suggested order: N, then P, then Q. O's fix is Y (far off).
 
 ### N — producers write straight into NPU-visible memory
 
@@ -487,39 +486,15 @@ shrink.
 
 About 10 waits per 50-read run each lose 80-210 ms, with the iGPU idle, before the first copy into a staging buffer
 that was just allocated with `hipExtMallocWithFlags`. They fall on the first call of each conv layer, the first wqkv /
-out_proj calls in batch 0, and one conv + one addrmsnorm in batch 1 (likely a new size for the smaller last batch). It
-is ~6% of the 50-read benchmark but a fixed cost, so long runs absorb it.
+out_proj calls in batch 0, and one conv + one addrmsnorm in batch 1 (likely a new size for the smaller last batch).
 
-Why it happens: the NPU-visible memory grew one step at a time, not by design. B1 gave every kernel its own shared
-buffers, L step 1 added the `npu_shared_alloc` pool (entries reused by size, best fit within 2x), and the in-flight path
-added call-sized staging buffers (`inflight_staging`). Each new size is allocated (`hipExtMallocWithFlags`), exported
-as a dma-buf and imported into XRT the first time it is needed, in the middle of the first batch.
+Why it is fixed per run: the stalls come at the first use of each new buffer (ops x sizes). After that the pool
+and staging buffers are reused for every later call and batch, so more reads add more batches of the same size but no
+new stalls. Only a smaller last batch can add a few (batch 1 here: one conv, one addrmsnorm). ~1 s per slorado run
+whatever the read count: ~6% of the 50-read benchmark, well under 1% of a run of thousands of reads.
 
-**Fix: one arena for the whole run.**
-- At startup: one large uncached allocation, exported and imported into XRT once.
-- Every pool tensor and staging buffer is an offset in it, bound per launch as an XRT sub-buffer
-  (`xrt::bo(parent, size, offset)`, ~0.1 us, `test/subrange_bo_test.cpp`, R60). 4 KiB-aligned ranges.
-- A free-list allocator behind the existing calls (`npu_shared_alloc` / `npu_shared_free`, the staging allocation), so
-  no call site changes. Ranges are released in any order (torch `from_blob` deleters), so not a bump allocator.
-  Reusing a range at once is safe for the reason the pool already relies on: every NPU launch waits for all queued
-  iGPU work first.
-- Size: the peak pool use depends on the batch size (128 chunks x T for SUP); computed from the config, or today's
-  peak measured once plus headroom. If it runs out, fall back to today's on-demand path. Memory is not a constraint
-  (peak RSS of the whole run 1.8 GB).
-
-Works with N: N decides which tensors live in NPU-visible memory, the arena how that memory is provided, so N's new
-pool tensors add no stalls of their own.
-
-**First, a small standalone test** (allocate, optionally export + import, then time the first `hipMemcpyAsync`, for a
-few sizes). It decides how much the arena gains on the 50-read benchmark (16.77 s; stalls ~0.99 s):
-- cost per allocation / import: one arena pays it once (~0.1 s), **~0.9 s saved** (-> ~15.9 s);
-- cost per page on first touch: the arena has to be touched once, proportional to its size, and the model loads
-  inside the first batch, so that still counts in inference time; the gain is only what bulk touching saves over ~10
-  separate stalls, **~0.1-0.3 s**.
-
-Either way it is a fixed cost per run: ~6% of the 50-read benchmark, well under 1% of a run of thousands of reads. N
-(~0.4 s per 50 reads, growing with the read count) is the bigger item for throughput; the arena is cheap and matters
-most for the benchmark number.
+Not fixed now: the fix (one arena for the run) is Y, kept as a far-off item: small fixed gain, and it replaces the
+allocator under every NPU path.
 
 ### P — conv's im2col prep
 
@@ -540,3 +515,41 @@ Option 2, remove: J (im2col inside the kernel), which also cuts the bytes the co
 each norm (norm1 + norm2: 0.13 s in waits). Either the kernel reads x and y from two separate inputs (kernel and
 nn_npu change), or the producers (out_proj, fc2 and the previous norm) write their outputs into the two halves of a pool
 buffer with a row pitch. Smallest of the four; the second form shares N's plumbing, so it goes after N.
+
+### Y — one NPU-visible arena for the whole run (far off; fixes O)
+
+Kept far off: the gain is a small fixed cost per run (O), and the change has real risk: it replaces the allocator
+under every NPU path (pool, staging, chained tensors), a wrong range or a reuse too early gives silently wrong values
+rather than a crash, and the size has to cover the peak of every batch shape. Do it only if the 50-read benchmark
+number itself matters.
+
+Why it happens: the NPU-visible memory grew one step at a time, not by design. B1 gave every kernel its own shared
+buffers, L step 1 added the `npu_shared_alloc` pool (entries reused by size, best fit within 2x), and the in-flight path
+added call-sized staging buffers (`inflight_staging`). Each new size is allocated (`hipExtMallocWithFlags`), exported
+as a dma-buf and imported into XRT the first time it is needed, in the middle of the first batch.
+
+**Design:**
+- At startup: one large uncached allocation, exported and imported into XRT once.
+- Every pool tensor and staging buffer is an offset in it, bound per launch as an XRT sub-buffer
+  (`xrt::bo(parent, size, offset)`, ~0.1 us, `test/subrange_bo_test.cpp`, R60). 4 KiB-aligned ranges.
+- A free-list allocator behind the existing calls (`npu_shared_alloc` / `npu_shared_free`, the staging allocation), so
+  no call site changes. Ranges are released in any order (torch `from_blob` deleters), so not a bump allocator.
+  Reusing a range at once is safe for the reason the pool already relies on: every NPU launch waits for all queued
+  iGPU work first.
+- Size: the peak pool use depends on the batch size (128 chunks x T for SUP); computed from the config, or today's
+  peak measured once plus headroom. If it runs out, fall back to today's on-demand path. Memory is not a constraint
+  (peak RSS of the whole run 1.8 GB).
+
+Works with N: N decides which tensors live in NPU-visible memory, the arena how that memory is provided, so N's new
+pool tensors add no stalls of their own.
+
+**A small standalone test first** (allocate, optionally export + import, then time the first `hipMemcpyAsync`, for a
+few sizes). It decides how much the arena gains on the 50-read benchmark (16.77 s; stalls ~0.99 s):
+- cost per allocation / import: one arena pays it once (~0.1 s), **~0.9 s saved** (-> ~15.9 s);
+- cost per page on first touch: the arena has to be touched once, proportional to its size, and the model loads
+  inside the first batch, so that still counts in inference time; the gain is only what bulk touching saves over ~10
+  separate stalls, **~0.1-0.3 s**.
+
+Either way it is a fixed cost per run: ~6% of the 50-read benchmark, well under 1% of a run of thousands of reads. N
+(~0.4 s per 50 reads, growing with the read count) is the bigger item for throughput; the arena matters most for the
+benchmark number.
