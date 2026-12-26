@@ -578,3 +578,17 @@ attention, crf -> decode). Binaries `~/p0/bin/exp-chain2b`. Basecalls 50/50 iden
 `configs/default.env` now sets `OPENFISH_NPU_CHAIN=2`. `~/p0/bin/default` rebuilt at slorado e5feaa1 (rocm-npu
 637022f8); the R63 binaries are in `~/p0/bin/default-2026-12-25-r63/`. Check run `2026-12-26_051311_default_check_r70`:
 basecalls 50/50 identical to R63, inference **16.15 s** (R63 16.77 s).
+
+## P, option 1 — results (2026-12-26, R71; not promoted)
+
+`OPENFISH_NPU_CONV_OVERLAP=1` (slorado 230ba7e; openfish 4023e54 adds `openfish_linear_npu_dev_bf16_start` /
+`openfish_linear_npu_dev_wait`, the in-flight call in two halves): `conv1d_npu` queues slice b + 1's im2col / pad / cast
+before waiting for slice b's GEMM. Basecalls 50/50 identical.
+
+- The overlap works: in the trace, the waits before a layer's 2nd..last slices fall 0.25 -> 0.10 s.
+- But that was the small part. Most of conv's 0.78 s wait is the **first slice of each layer** (10 per run, 0.53-0.67
+  s): the one-off allocation stalls (O) plus per-layer iGPU work before it (the previous layer's swish, bias add and
+  layout copies, this layer's input permute). Nothing is on the NPU then, so nothing hides it.
+- conv's NPU kernel time rose (1.29 -> 1.48 s untraced A/B, 1.23 -> 1.31 s traced), possibly DDR contention with the
+  concurrent iGPU copies. Net: no gain (A/B conv_stack 2.23 -> 2.43 s).
+- Kept behind the switch (off by default). The start / wait API is reusable (e.g. for Z).
