@@ -609,3 +609,17 @@ stages it touches ff -0.38, mm -0.09, norm1 + norm2 +0.46 s -> ~0 net at 50 read
 norm1 stall on the default path). Not promoted: worth it only once its one-off costs (three kernel loads, first-touch
 on the new buffers) are gone, or on longer runs.
 
+## J — conv (2026-12-26, R73; not promoted)
+
+Per layer (R69 trace, steady batch): NPU 55 / 122 / 111 / 103 / 209 ms, iGPU im2col etc. 12 / 69 / 39 / 35 / 17 ms.
+- **J-a** `OPENFISH_NPU_CONV_ROWS=32768` (CRFModel): at least that many rows per conv call, so conv4 / conv5 fill whole
+  launches (conv5 ran 8,192 rows on a 16,384-row kernel). conv5 NPU 209 -> 104 ms per batch, bit-identical.
+- **J-b** `OPENFISH_NPU_CONV_POOL=1`: the im2col gathered straight into pool memory. Slower (strided writes into that
+  memory); dropped.
+- **J-c** `experimental/conv_win`: conv2-5's GEMM reads each output row's window from the padded time-major input with
+  its own DMA (no im2col on the iGPU; K in [tap][channel] order). Kernel bit-identical to the default fed the same K
+  order. slorado with J-a (`2026-12-26_094330_exp-convj2_jc`): conv_stack 2.20 -> 2.02 s; basecalls 9/50 identical
+  (summation order), accuracy median 0.9702 / mean 0.9374 (R70 0.9686 / 0.9359). Switch:
+  `OPENFISH_NPU_GEMM_ARTIFACTS_CONV=<conv_win artifacts>` (+ J-a). Details and the DSL / nn_npu gotchas:
+  `conv_win/NOTES.md`. Open: conv3's stale-output guard takes 62 ms per batch here (2 ms before), no launch waits.
+
