@@ -378,7 +378,7 @@ def build_module(
                             @h.body
                             def _(tx, ty):
                                 if a_rg:
-                                    l1_a = air.alloc([MP, KB_in, 2, BFP16_BYTES_PER_BLOCK * 8], i8, scope=h.private())
+                                    l1_a = air.alloc([1, MP, KB_in, 2, BFP16_BYTES_PER_BLOCK * 8], i8, scope=h.private())
                                 elif a_bfp16:
                                     l1_a = air.alloc([tile_a_bytes], i8, scope=h.private())
                                 else:
@@ -395,8 +395,8 @@ def build_module(
                                     ops.load(
                                         l1_a,
                                         l2_a[tx, :, kb0 : kb0 + KB_in, :]
-                                        .reshape(MP, 2, KB_in, BFP16_BYTES_PER_BLOCK * 8)
-                                        .transpose(0, 2, 1, 3),
+                                        .reshape(1, MP, 2, KB_in, BFP16_BYTES_PER_BLOCK * 8)  # leading 1: tx's axis
+                                        .transpose(0, 1, 3, 2, 4),
                                     )
                                   elif a_bfp16:
                                     ops.load(l1_a, l2_a[tx, j, :])  # one packed A tile, already in L1 order
