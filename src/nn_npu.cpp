@@ -336,7 +336,7 @@ struct gemm_kernel_t {
     // per row), written by addrmsnorm_pack; rope_a then carries its table tile bytes in blocks k / 8 .. a_rg - 1
     uint64_t a_rg = 0;
     // J (experimental/conv_win): A is the padded time-major conv input X [chunks, tpad, c] and the kernel reads each
-    // output row's window from it (manifest conv_x "tpad,c,s,tout"); a launch covers m / tout whole chunks
+    // output row's window from it (manifest conv_x "<tpad>x<c>x<s>x<tout>"); a launch covers m / tout whole chunks
     uint64_t cx_tpad = 0, cx_c = 0, cx_s = 0, cx_tout = 0;
     uint64_t tile_m = 0;
     xrt::device device;
@@ -378,10 +378,10 @@ struct gemm_kernel_t {
         b_pairs = json.find("\"b_pairs\"") != std::string::npos;
         if (json.find("\"a_rg_blocks\"") != std::string::npos) a_rg = std::stoull(manifest_field(json, "a_rg_blocks"));
         if (json.find("\"conv_x\"") != std::string::npos) {
-            if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lu,%lu,%lu,%lu", (unsigned long *)&cx_tpad,
+            if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lux%lux%lux%lu", (unsigned long *)&cx_tpad,
                             (unsigned long *)&cx_c, (unsigned long *)&cx_s, (unsigned long *)&cx_tout) != 4 ||
                 !cx_tout || m % cx_tout) {
-                throw std::runtime_error("manifest conv_x: \"tpad,c,s,tout\" with m a multiple of tout");
+                throw std::runtime_error("manifest conv_x: \"tpadxcxsxtout\" with m a multiple of tout");
             }
         }
         if (json.find("\"tile_m\"") != std::string::npos) tile_m = std::stoull(manifest_field(json, "tile_m"));
@@ -1434,7 +1434,7 @@ int npu_gemm_conv_x(const char *op, uint64_t K, uint64_t N, uint64_t *geom) {
         const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
         if (json.find("\"conv_x\"") == std::string::npos) return 0;
         unsigned long v[4];
-        if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lu,%lu,%lu,%lu", &v[0], &v[1], &v[2], &v[3]) != 4) return 0;
+        if (std::sscanf(manifest_field(json, "conv_x").c_str(), "%lux%lux%lux%lu", &v[0], &v[1], &v[2], &v[3]) != 4) return 0;
         for (int i = 0; i < 4; ++i) geom[i] = v[i];
         geom[4] = std::stoull(manifest_field(json, "m"));
         return 1;

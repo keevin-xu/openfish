@@ -70,7 +70,7 @@ manifest = {
     "kernel": "gemm_bf16", "method": "fused-cast", "mmul": args.mmul, "file": name, "format": "elf",
     "kernel_name": artifact.kernel, "m": M, "k": K, "n": N, **{k: v for k, v in TILE.items() if k.startswith("tile")},
     "herd": f"{TILE['herd_m']}x{TILE['herd_n']}", "args": "A_bf16,B_bf16,C_f32,C_bf16",
-    **({"conv_x": args.conv_x, "a_layout": "X [m / tout, tpad, c] bf16 (padded, time-major); K = tap * c + channel"} if CX else {}),
+    **({"conv_x": "x".join(str(v) for v in CX), "a_layout": "X [m / tout, tpad, c] bf16 (padded, time-major); K = tap * c + channel"} if CX else {}),
     "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
 }
 (out / f"gemm_k{K}_n{N}.json").write_text(json.dumps(manifest, indent=2) + "\n")
