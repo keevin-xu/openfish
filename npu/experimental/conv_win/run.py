@@ -1045,11 +1045,12 @@ def build_module_gemm_cast(
         privates.add(p.strip())
     privates_str = "\n  ".join(sorted(privates))
 
+    a_shape = f"{m}x{k}" if conv_x is None else str((m // conv_x[3]) * conv_x[0] * conv_x[1])
     combined = "\n".join(maps_all) + f"""
 module {{
   {privates_str}
   func.func @gemm_cast_bf16(
-    %arg0: memref<{m}x{k}xbf16>,
+    %arg0: memref<{a_shape}xbf16>,
     %arg1: memref<{k}x{n}xbf16>,
     %arg2: memref<{m}x{n}xf32>,
     %arg3: memref<{m}x{n}xbf16>
