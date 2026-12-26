@@ -553,3 +553,22 @@ few sizes). It decides how much the arena gains on the 50-read benchmark (16.77 
 Either way it is a fixed cost per run: ~6% of the 50-read benchmark, well under 1% of a run of thousands of reads. N
 (~0.4 s per 50 reads, growing with the read count) is the bigger item for throughput; the arena matters most for the
 benchmark number.
+
+## N — results (2026-12-26, R67-R69; not promoted yet)
+
+`OPENFISH_NPU_CHAIN=2` (slorado a016ab1, TxModel `npu_gemm_in_bf16` / `npu_gemm_out_empty`): every `linear_maybe_npu`
+GEMM casts its bf16 input into pool memory and writes its output there, also when an iGPU op reads it (wqkv ->
+attention, crf -> decode). Binaries `~/p0/bin/exp-chain2b`. Basecalls 50/50 identical in every run.
+
+- R67, first version incl. conv (im2col A and output in pool): 18.07 s vs R63 16.77. conv's part was dropped: its
+  copies saved 0.07 s, and making the im2col matrix into / copying the strided output out of uncached memory looked
+  slower (its sdp_attn +1.1 s was noise, R68).
+- R68, without conv, same binary back to back: CHAIN=1 17.09 s, **CHAIN=2 16.80 s** (-0.29). out_proj 0.89 -> 0.74,
+  norm1 1.03 -> 0.64, wqkv host out 0.14 -> 0, crf host in / out 0.24 / 0.04 -> 0. Run-to-run noise ~0.3 s (CHAIN=1 is
+  R63's code: 17.09 vs 16.77 s).
+- R69, traced CHAIN=2 (`2026-12-26_042946_exp-chain2b_trace`): NPU waits for the iGPU **2.08 -> 1.12 s** vs the R62
+  trace (out_proj 0.40 -> 0.02, wqkv 0.38 -> 0.16, crf 0.04 -> 0, norm1 0.16 -> 0.07); one-off stalls 10 -> 6;
+  neither-busy 2.83 -> 2.23 s. conv's im2col copy time varies run to run on its own (0.47 vs 0.26 s busy in the two
+  traces), which is R68's conv difference.
+- Left in the waits: conv 0.78 s (im2col prep, P; 5 first-call stalls, O), wqkv 0.16 s (2-D rope-row copy + a
+  first-call stall), the norms' `[x | y]` copies 0.14 s (Q).
