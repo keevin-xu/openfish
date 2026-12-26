@@ -263,6 +263,8 @@ struct inflight_run_t {
     shared_buf_t a, c;              // the launch's input / output ranges (XRT sub-buffers of pool entries)
     xrt::run run;
     const void *w_key = nullptr;    // GEMMs: the weight currently bound as arg 1
+    shared_buf_t p;                 // addrmsnorm_pack (I part 2): the packed second output (arg 3), bound for p_key
+    const void *p_key = nullptr;
 };
 struct inflight_t {
     std::map<std::pair<const void *, const void *>, std::unique_ptr<inflight_run_t>> runs;
@@ -330,6 +332,9 @@ struct gemm_kernel_t {
     // GEMM ((out_n * 9 / 8) bytes per row, 64-row groups); a_bfp16 = A is such tiles (k * 9 / 8 bytes per row);
     // b_pairs = B blocks in column-block pairs [n_b / 2][k_b][2] within each tile
     bool pack_out = false, a_bfp16 = false, b_pairs = false;
+    // I part 2 (experimental/norm_pack): a_bfp16 with A in row-group order, [rows / 8, a_rg, 72] bytes (a_rg * 9 bytes
+    // per row), written by addrmsnorm_pack; rope_a then carries its table tile bytes in blocks k / 8 .. a_rg - 1
+    uint64_t a_rg = 0;
     uint64_t tile_m = 0;
     xrt::device device;
     xrt::elf elf;
@@ -368,6 +373,7 @@ struct gemm_kernel_t {
         pack_out = json.find("\"pack_out\"") != std::string::npos;
         a_bfp16 = json.find("\"a_bfp16\"") != std::string::npos;
         b_pairs = json.find("\"b_pairs\"") != std::string::npos;
+        if (json.find("\"a_rg_blocks\"") != std::string::npos) a_rg = std::stoull(manifest_field(json, "a_rg_blocks"));
         if (json.find("\"tile_m\"") != std::string::npos) tile_m = std::stoull(manifest_field(json, "tile_m"));
         if (method == "bfp16w") {
             tile_n = std::stoull(manifest_field(json, "tile_n"));
@@ -1392,6 +1398,25 @@ int npu_gemm_packed(const char *op, uint64_t K, uint64_t N) {
     }
 }
 
+// I part 2: blocks per row group of op's row-group packed A (manifest a_rg_blocks; a_rg * 9 bytes per row), else 0.
+uint64_t npu_gemm_a_rg(const char *op, uint64_t K, uint64_t N) {
+    try {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        if (json.find("\"a_rg_blocks\"") == std::string::npos) return 0;
+        const uint64_t v = std::stoull(manifest_field(json, "a_rg_blocks"));
+        static std::unordered_map<std::string, bool> told;
+        if (!told[op]) {
+            fprintf(stderr, "[nn_npu] %s: GEMM %lux%lu reads row-group packed A (%lu blocks per row group)\n", op,
+                    (unsigned long)K, (unsigned long)N, (unsigned long)v);
+            told[op] = true;
+        }
+        return v;
+    } catch (const std::exception &e) {
+        return 0;
+    }
+}
+
 // rope_a: the [rows, cols] fp32 table of [cos | sin] (row = position) for op's fused GEMM, kept as bf16. Set before the
 // first call; written into the kernel's shared A' buffer once.
 std::unordered_map<std::string, std::vector<uint16_t>> g_rope_tables;
@@ -1707,8 +1732,11 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
         // rope_a: A' rows are KA = k_ext columns (x, then the table row and zeros, written once below)
         const bool ropea = g.epilogue == "rope_a";
         const uint64_t KA = ropea ? g.k_ext : K;
+        // rope_a with packed row-group A (I part 2): the caller's rows already hold the table (npu_gemm_rg_buffer), so
+        // A is bound / copied like any packed input; ropea_ext = A' rows built here from bf16 x and the table
+        const bool ropea_ext = ropea && !g.a_bfp16;
         // bytes per row: A (bf16, or packed bfp16 tiles), C (Out, or packed bfp16 tiles for the next GEMM)
-        const uint64_t a_row = g.a_bfp16 ? K * 9 / 8 : KA * sizeof(uint16_t);
+        const uint64_t a_row = g.a_rg ? g.a_rg * 9 : g.a_bfp16 ? K * 9 / 8 : KA * sizeof(uint16_t);
         const uint64_t c_row = g.pack_out ? g.out_n * 9 / 8 : g.out_n * sizeof(Out);
         // packed kernels only through linear_npu_dev_packed (the caller's buffers hold packed bytes), never as plain bf16
         if ((g.a_bfp16 || g.pack_out) != packed_io) {
@@ -1718,8 +1746,8 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                                                  "packed, fc2 enabled, zero-copy); point OPENFISH_NPU_GEMM_ARTIFACTS_<OP> "
                                                  "at a plain kernel otherwise");
         }
-        if ((g.a_bfp16 || g.pack_out) && (f32 || ropea || !g.tile_m || g.m % g.tile_m || rows % g.tile_m)) {
-            throw std::runtime_error("packed activations: bf16 out, no rope, rows a multiple of tile_m");
+        if ((g.a_bfp16 || g.pack_out) && (f32 || (ropea && !g.a_rg) || !g.tile_m || g.m % g.tile_m || rows % g.tile_m)) {
+            throw std::runtime_error("packed activations: bf16 out, no rope (unless row-group A), rows a multiple of tile_m");
         }
         const uint8_t *dxb = reinterpret_cast<const uint8_t *>(dx);
         uint8_t *doutb = reinterpret_cast<uint8_t *>(dout);
@@ -1740,12 +1768,12 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             std::vector<char> a_in(launches), c_in(launches);  // range already in a pool tensor (bound in place)
             bool need_a = false, need_c = false;
             for (uint64_t l = 0; l < launches; ++l) {
-                a_in[l] = !ropea && pool_view(dxb + l * m * a_row, a_bytes, nullptr);
+                a_in[l] = !ropea_ext && pool_view(dxb + l * m * a_row, a_bytes, nullptr);
                 c_in[l] = pool_view(doutb + l * m * c_row, c_bytes, nullptr);
                 need_a |= !a_in[l];
                 need_c |= !c_in[l];
             }
-            if (need_a && inflight_staging(inf.st_a, inf.st_a_bytes, launches * a_bytes) && ropea) {
+            if (need_a && inflight_staging(inf.st_a, inf.st_a_bytes, launches * a_bytes) && ropea_ext) {
                 const uint64_t E = KA - K;  // new staging: the table columns into every slot, once
                 const std::vector<uint16_t> ext = rope_a_ext(op, g, m, K, KA);
                 for (uint64_t sl = 0; sl < inf.st_a_bytes / a_bytes; ++sl) {
@@ -1776,7 +1804,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
                     r.run.set_arg(1, wbo);
                     r.w_key = weight;
                 }
-                if (slot && ropea) {
+                if (slot && ropea_ext) {
                     hip_copy_2d_async(slot, KA * sizeof(uint16_t), dx + begin * K, K * sizeof(uint16_t), K * sizeof(uint16_t), count);
                     if (count < m) {
                         hip_memset_2d_async(slot + count * KA * sizeof(uint16_t), KA * sizeof(uint16_t), 0, K * sizeof(uint16_t),
@@ -1816,7 +1844,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             return;
         }
         shared_ensure(g.zc_a, g.device, a_bytes);
-        if (ropea) {
+        if (ropea_ext) {
             if (!g.lut_rows || m % g.lut_rows || rows % g.lut_rows) {
                 throw std::runtime_error("rope_a: rows (" + std::to_string(rows) + ") and m must be multiples of lut_rows");
             }
@@ -1843,7 +1871,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             TRACE_PUSH("ph:in");
             // L: input / output rows already in a pool tensor (whole m-row launch range) -> bind them, no copy
             shared_buf_t va, vc;
-            const bool bind_a = !ropea && pool_view(dxb + begin * a_row, a_bytes, va);
+            const bool bind_a = !ropea_ext && pool_view(dxb + begin * a_row, a_bytes, va);
             const bool bind_c = pool_view(doutb + begin * c_row, c_bytes, vc);
             shared_buf_t &ai = bind_a ? va : g.zc_a, &co = bind_c ? vc : zo;
             g.run.set_arg(0, ai.bo);
@@ -1851,7 +1879,7 @@ static void linear_dev_impl(const char *op, const uint16_t *dx, Out *dout, const
             stats.chain_in += bind_a;
             stats.chain_out += bind_c;
             if (bind_a) {
-            } else if (ropea) {  // x rows into A' (pitch KA); the table columns stay
+            } else if (ropea_ext) {  // x rows into A' (pitch KA); the table columns stay
                 hip_copy_2d_async(g.zc_a.dptr, KA * sizeof(uint16_t), dx + begin * K, K * sizeof(uint16_t), K * sizeof(uint16_t),
                                   count);
                 if (count < m) {
@@ -2256,12 +2284,14 @@ void rmsnorm_npu_dev_bf16(const uint16_t *dx, const float *weight, uint16_t *dy,
 // Fused deepnorm residual + RMSNorm (experimental/add_rmsnorm_cc): out = rmsnorm(alpha * x + y) * weight, x = the
 // residual stream, y = the sublayer's output, bf16 in iGPU memory. Kernel "addrmsnorm_n<N>" (args XY [m, 2N], W, O);
 // alpha is compiled into the kernel (manifest alpha_bits must match).
-static kernel3_t &addrmsnorm_kernel(float alpha, uint64_t N) {
-    kernel3_t &k = get_kernel3("addrmsnorm_n" + std::to_string(N));
+static kernel3_t &addrmsnorm_kernel(float alpha, uint64_t N, const char *base = "addrmsnorm") {
+    kernel3_t &k = get_kernel3(std::string(base) + "_n" + std::to_string(N));
     if (k.n != N || k.b != N) throw std::runtime_error("addrmsnorm shape mismatch");
     static std::unordered_map<kernel3_t *, uint16_t> checked;
     if (!checked.count(&k)) {
-        const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS_ADDRMSNORM");
+        std::string var = "OPENFISH_NPU_ARTIFACTS_";
+        for (const char *c = base; *c; ++c) var += (char)std::toupper((unsigned char)*c);
+        const char *dir = std::getenv(var.c_str());
         if (!dir || !*dir) dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
         const std::string json = read_file(std::string(dir) + "/" + k.name + ".json");
         checked[&k] = (uint16_t)std::stoul(manifest_field(json, "alpha_bits"), nullptr, 0);
@@ -2298,6 +2328,81 @@ void addrmsnorm_npu_dev_xy(float alpha, const uint16_t *dxy, const float *weight
     }
 }
 
+// I part 2 (experimental/norm_pack): addrmsnorm_npu_dev_xy that also writes its output rows as packed bfp16 A blocks in
+// row-group order (dpk [rows / 8, kbt, 72] bytes, kbt * 9 bytes per row; blocks N / 8 .. kbt - 1 of each row group are
+// left as they are). Kernel "addrmspack_n<N>" (args XY, W, O, P; folder OPENFISH_NPU_ARTIFACTS_ADDRMSPACK or
+// OPENFISH_NPU_ARTIFACTS; manifest "kbt"). In-flight runs only, and every range must be in pool memory (chained).
+void addrmsnorm_npu_dev_xy_pack(float alpha, const uint16_t *dxy, const float *weight, uint16_t *dout, uint8_t *dpk,
+                                uint64_t rows, uint64_t N) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    TRACE_SCOPE("npu:addrmspack");
+    try {
+        kernel3_t &k = addrmsnorm_kernel(alpha, N, "addrmspack");
+        static std::unordered_map<kernel3_t *, uint64_t> kbts;
+        if (!kbts.count(&k)) {
+            const char *dir = std::getenv("OPENFISH_NPU_ARTIFACTS_ADDRMSPACK");
+            if (!dir || !*dir) dir = std::getenv("OPENFISH_NPU_ARTIFACTS");
+            kbts[&k] = std::stoull(manifest_field(read_file(std::string(dir) + "/" + k.name + ".json"), "kbt"));
+        }
+        if (!inflight_on()) throw std::runtime_error("needs OPENFISH_NPU_INFLIGHT=1");
+        if (rows % 8 || k.m % 8) throw std::runtime_error("rows must be a multiple of 8");
+        npu_stats_t &stats = op_stats("addrmspack");
+        rows_upload_b(k, stats, weight);
+        const uint64_t n = k.n, bytes = k.m * n * sizeof(uint16_t), a_bytes = 2 * bytes, p_row = kbts[&k] * 9,
+                       p_bytes = k.m * p_row;
+        if (k.a != k.m * 2 * n) throw std::runtime_error(k.name + ": manifest a != m * 2n");
+        inflight_t &inf = k.inf;
+        if (inf.runs.size() > 512) inf.runs.clear();
+        const uint64_t launches = (rows + k.m - 1) / k.m;
+        auto t1 = clock_type::now();
+        std::vector<inflight_run_t *> rs(launches);
+        {
+            TRACE_SCOPE("ph:in");
+            for (uint64_t l = 0; l < launches; ++l) {
+                const uint64_t begin = l * k.m;
+                const void *ap = dxy + begin * 2 * n;
+                void *cp = dout + begin * n;
+                uint8_t *pp = dpk + begin * p_row;
+                if (!pool_view(ap, a_bytes, nullptr) || !pool_view(cp, bytes, nullptr) || !pool_view(pp, p_bytes, nullptr)) {
+                    throw std::runtime_error("every launch range must be in pool memory (OPENFISH_NPU_CHAIN)");
+                }
+                bool created = false;
+                inflight_run_t &r = inflight_get(inf, k.kernel, ap, a_bytes, cp, bytes, stats, created);
+                if (created) {
+                    r.run.set_arg(0, r.a.bo);
+                    r.run.set_arg(1, k.bo_b);
+                    r.run.set_arg(2, r.c.bo);
+                }
+                if (r.p_key != pp) {
+                    pool_view(pp, p_bytes, r.p);
+                    r.run.set_arg(3, r.p.bo);
+                    r.p_key = pp;
+                }
+                guard_arm_dev(r.c, bytes);
+                stats.chain_in += 1;
+                stats.chain_out += 1;
+                rs[l] = &r;
+            }
+        }
+        hip_sync();
+        auto t2 = clock_type::now();
+        inflight_execute(rs, bytes, 2, k.name, stats);
+        if (inflight_bo_sync()) {
+            for (inflight_run_t *r : rs) r->p.bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        }
+        auto t3 = clock_type::now();
+        stats.t_in += std::chrono::duration<double>(t2 - t1).count();
+        stats.t_kernel += std::chrono::duration<double>(t3 - t2).count();
+        stats.calls += 1;
+        stats.launches += launches;
+        stats.zc_launches += launches;
+        stats.elements += rows * n;
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("addrmsnorm_npu_dev_xy_pack: %s", e.what());
+        exit(EXIT_FAILURE);
+    }
+}
+
 void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint64_t rows, uint64_t head_dim) {
     std::lock_guard<std::mutex> guard(g_mutex);
     TRACE_SCOPE("npu:rope");
@@ -2315,6 +2420,65 @@ void rope_npu_dev_bf16(const uint16_t *dx, const float *lut, uint16_t *dy, uint6
         exit(EXIT_FAILURE);
     }
 }
+// I part 2 (experimental/norm_pack): a persistent pool buffer for op's row-group packed A when its kernel is rope_a with
+// a_rg (wqkv): rows (padded to 65536) x a_rg * 9 bytes. Blocks K / 8 .. a_rg - 1 of every row group hold the rope table
+// tile bytes (written once here: tile t = rows 64 t .. 64 t + 63, the bf16 table rows in the bf16 kernel's L1 A order,
+// split over two packed tiles as matmul_bfp16_x_bfp16_lut_f32 reads them back); blocks 0 .. K / 8 - 1 are the
+// producer's (addrmsnorm_npu_dev_xy_pack). One per (op, rows), never freed. The rope table must be set first.
+void *npu_gemm_rg_buffer(const char *op, uint64_t rows, uint64_t K, uint64_t N) {
+    std::lock_guard<std::mutex> guard(g_mutex);
+    try {
+        static std::map<std::pair<std::string, uint64_t>, void *> bufs;
+        const auto key = std::make_pair(std::string(op), rows);
+        if (bufs.count(key)) return bufs[key];
+        const std::string json = read_file(gemm_dir(op) + "/gemm_k" + std::to_string(K) + "_n" + std::to_string(N) + ".json");
+        if (json.find("\"a_rg_blocks\"") == std::string::npos) throw std::runtime_error("kernel has no row-group A");
+        const uint64_t kbt = std::stoull(manifest_field(json, "a_rg_blocks")), tk = std::stoull(manifest_field(json, "tile_k_l1")),
+                       tm = std::stoull(manifest_field(json, "tile_m"));
+        const uint64_t rgb = kbt * 72, kb = K / 8, tb = (kbt - kb) * 72;  // bytes per row group; table bytes per row group
+        auto it = g_rope_tables.find(op);
+        if (it == g_rope_tables.end()) throw std::runtime_error("no rope table set (npu_gemm_set_rope_table)");
+        const auto &t = it->second;
+        const uint64_t lr = t[0], tc = t[1];
+        const uint64_t TA = tm * tk * 9 / 8, TL = tm * tk * 2;
+        if (tc != tk || tm != 64 || kbt * 8 != K + 2 * tk || lr % tm || rows % lr || TL > 2 * TA) {
+            throw std::runtime_error("row-group rope table: shape mismatch");
+        }
+        // one table period (lr rows): the table blocks of its lr / 8 row groups
+        std::vector<uint8_t> hp(lr / 8 * tb, 0);
+        std::vector<uint8_t> pad(2 * TA);
+        const uint64_t MB = tm / 8, KB = tk / 8;
+        for (uint64_t ti = 0; ti < lr / tm; ++ti) {
+            std::fill(pad.begin(), pad.end(), 0);
+            uint16_t *tile = reinterpret_cast<uint16_t *>(pad.data());  // [m_b][k_b][r][s] bf16
+            for (uint64_t mb = 0; mb < MB; ++mb)
+                for (uint64_t kk = 0; kk < KB; ++kk)
+                    for (uint64_t r = 0; r < 8; ++r)
+                        for (uint64_t c = 0; c < 8; ++c)
+                            tile[((mb * KB + kk) * 8 + r) * 8 + c] = t[2 + (ti * tm + mb * 8 + r) * tc + kk * 8 + c];
+            for (uint64_t j = 0; j < 2; ++j)  // packed tile j = [m_b / 2][k_b][m_b % 2][72] of the gathered L1 order
+                for (uint64_t mp = 0; mp < MB / 2; ++mp)
+                    for (uint64_t kk = 0; kk < KB; ++kk)
+                        for (uint64_t h = 0; h < 2; ++h)
+                            std::memcpy(&hp[(ti * MB + 2 * mp + h) * tb + (j * KB + kk) * 72],
+                                        &pad[j * TA + ((mp * KB + kk) * 2 + h) * 72], 72);
+        }
+        const uint64_t prow = (rows + 65535) / 65536 * 65536;
+        uint8_t *buf = static_cast<uint8_t *>(pool_alloc(prow / 8 * rgb));
+        for (uint64_t q = 0; q < prow / lr; ++q) {
+            hip_copy_2d_async(buf + q * (lr / 8) * rgb + kb * 72, rgb, hp.data(), tb, tb, lr / 8);
+        }
+        hip_sync();
+        fprintf(stderr, "[nn_npu] %s: row-group A buffer for %lu rows (%.1f MB, rope table in blocks %lu..%lu)\n", op,
+                (unsigned long)rows, prow / 8 * rgb / 1e6, (unsigned long)kb, (unsigned long)(kbt - 1));
+        bufs[key] = buf;
+        return buf;
+    } catch (const std::exception &e) {
+        OPENFISH_ERROR("npu_gemm_rg_buffer(%s): %s", op, e.what());
+        exit(EXIT_FAILURE);
+    }
+}
+
 #else
 static void zerocopy_unavailable() {
     OPENFISH_ERROR("%s", "zero-copy NPU ops need a rocm=1 npu=1 build");
@@ -2339,6 +2503,13 @@ void *npu_shared_alloc(uint64_t) {
 }
 void npu_shared_free(void *) {}
 void addrmsnorm_npu_dev_xy(float, const uint16_t *, const float *, uint16_t *, uint64_t, uint64_t) { zerocopy_unavailable(); }
+void addrmsnorm_npu_dev_xy_pack(float, const uint16_t *, const float *, uint16_t *, uint8_t *, uint64_t, uint64_t) {
+    zerocopy_unavailable();
+}
+void *npu_gemm_rg_buffer(const char *, uint64_t, uint64_t, uint64_t) {
+    zerocopy_unavailable();
+    return nullptr;
+}
 void silu_mul_npu_dev_bf16(const uint16_t *, const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }
 void axpy_npu_dev_bf16(float, const uint16_t *, const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }
 void silu_npu_dev_bf16(const uint16_t *, uint16_t *, uint64_t) { zerocopy_unavailable(); }

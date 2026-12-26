@@ -102,6 +102,9 @@ uint64_t openfish_npu_gemm_rope_rows(const char *op, uint64_t in_dim, uint64_t o
 int openfish_npu_gemm_packed(const char *op, uint64_t in_dim, uint64_t out_dim) {
     return npu_gemm_packed(op, in_dim, out_dim);
 }
+uint64_t openfish_npu_gemm_a_rg(const char *op, uint64_t in_dim, uint64_t out_dim) {
+    return npu_gemm_a_rg(op, in_dim, out_dim);
+}
 void openfish_npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols) {
     npu_gemm_set_rope_table(op, table, rows, cols);
 }
@@ -127,6 +130,13 @@ void openfish_npu_shared_free(void *p) { npu_shared_free(p); }
 void openfish_addrmsnorm_npu_dev_xy(float alpha, const uint16_t *xy, const float *weight, uint16_t *out, uint64_t n_rows,
                                     uint64_t dim) {
     addrmsnorm_npu_dev_xy(alpha, xy, weight, out, n_rows, dim);
+}
+void openfish_addrmsnorm_npu_dev_xy_pack(float alpha, const uint16_t *xy, const float *weight, uint16_t *out,
+                                         uint8_t *packed, uint64_t n_rows, uint64_t dim) {
+    addrmsnorm_npu_dev_xy_pack(alpha, xy, weight, out, packed, n_rows, dim);
+}
+void *openfish_npu_gemm_rg_buffer(const char *op, uint64_t n_rows, uint64_t in_dim, uint64_t out_dim) {
+    return npu_gemm_rg_buffer(op, n_rows, in_dim, out_dim);
 }
 void openfish_silu_mul_npu_dev_bf16(const uint16_t *gate, const uint16_t *up, uint16_t *out, uint64_t n) {
     silu_mul_npu_dev_bf16(gate, up, out, n);

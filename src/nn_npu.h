@@ -49,6 +49,8 @@ uint64_t npu_gemm_out_n(const char *op, uint64_t K, uint64_t N);
 uint64_t npu_gemm_rope_rows(const char *op, uint64_t K, uint64_t N);
 // bit 1: op's GEMM writes packed bfp16 A tiles for the next GEMM; bit 2: it reads them (zero-copy path)
 int npu_gemm_packed(const char *op, uint64_t K, uint64_t N);
+// I part 2: blocks per row group of op's row-group packed A (a_rg * 9 bytes per row), else 0
+uint64_t npu_gemm_a_rg(const char *op, uint64_t K, uint64_t N);
 void npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void linear_npu_dev_bf16_f32(const char *op, const uint16_t *dx, float *dout, const float *weight, uint64_t rows, uint64_t K,
                              uint64_t N);
@@ -77,6 +79,11 @@ void addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *dx, const uint16_t *dy
                              uint64_t rows, uint64_t N);
 // the same with x and y already interleaved as [x | y] rows (dxy: rows x 2N)
 void addrmsnorm_npu_dev_xy(float alpha, const uint16_t *dxy, const float *weight, uint16_t *dout, uint64_t rows, uint64_t N);
+// I part 2: the same, also writing the rows as packed bfp16 A blocks in row-group order (dpk: [rows / 8, kbt, 72] bytes)
+void addrmsnorm_npu_dev_xy_pack(float alpha, const uint16_t *dxy, const float *weight, uint16_t *dout, uint8_t *dpk,
+                                uint64_t rows, uint64_t N);
+// I part 2: persistent row-group packed A buffer for op's rope_a kernel (table blocks filled), rows x a_rg * 9 bytes
+void *npu_gemm_rg_buffer(const char *op, uint64_t rows, uint64_t K, uint64_t N);
 void rms_qkv_rope_npu_dev_bf16(const uint16_t *dx, const float *norm_w, const float *wqkv, const float *lut, uint16_t *dnormed,
                                uint16_t *dq, uint16_t *dk, uint16_t *dv, uint64_t rows, uint64_t T);
 

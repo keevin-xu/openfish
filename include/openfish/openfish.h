@@ -228,6 +228,8 @@ uint64_t openfish_npu_gemm_rope_rows(const char *op, uint64_t in_dim, uint64_t o
 // bytes per row, out_dim' = openfish_npu_gemm_out_n), bit 2 = it reads them (in_dim * 9 / 8 bytes per row). The
 // zero-copy openfish_linear_npu_dev_packed then takes / returns those bytes in place of bf16 rows.
 int openfish_npu_gemm_packed(const char *op, uint64_t in_dim, uint64_t out_dim);
+// I part 2: op's GEMM reads packed A in row-group order ([n_rows / 8, a_rg, 72] bytes): a_rg, else 0
+uint64_t openfish_npu_gemm_a_rg(const char *op, uint64_t in_dim, uint64_t out_dim);
 void openfish_npu_gemm_set_rope_table(const char *op, const float *table, uint64_t rows, uint64_t cols);
 void openfish_linear_npu_dev_bf16_f32(const char *op, const uint16_t *in, float *out, const float *weight, uint64_t n_rows,
                                       uint64_t in_dim, uint64_t out_dim);
@@ -259,6 +261,14 @@ void openfish_addrmsnorm_npu_dev_bf16(float alpha, const uint16_t *x, const uint
 // the same with x and y already interleaved as [x | y] rows (xy: n_rows x 2 * dim bf16)
 void openfish_addrmsnorm_npu_dev_xy(float alpha, const uint16_t *xy, const float *weight, uint16_t *out, uint64_t n_rows,
                                     uint64_t dim);
+// I part 2: the same, also writing the output rows as packed bfp16 A blocks for the next GEMM in row-group order
+// (packed: [n_rows / 8, kbt, 72] bytes, kbt from the kernel's manifest; blocks dim / 8 .. kbt - 1 are left alone). Pool
+// memory for every buffer, in-flight runs only.
+void openfish_addrmsnorm_npu_dev_xy_pack(float alpha, const uint16_t *xy, const float *weight, uint16_t *out,
+                                         uint8_t *packed, uint64_t n_rows, uint64_t dim);
+// I part 2: a persistent pool buffer of row-group packed A rows for op's rope_a GEMM (a_rg_blocks in its manifest),
+// with the rope table tile bytes in place; the producer writes the rest. Set the rope table first.
+void *openfish_npu_gemm_rg_buffer(const char *op, uint64_t n_rows, uint64_t in_dim, uint64_t out_dim);
 // normed, q (roped), k (roped), v: [n_rows, dim] each
 void openfish_rms_qkv_rope_npu_dev_bf16(const uint16_t *in, const float *norm_weight, const float *wqkv_weight,
                                         const float *lut, uint16_t *normed, uint16_t *q, uint16_t *k, uint16_t *v,
