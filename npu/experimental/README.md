@@ -419,3 +419,88 @@ No experiment folder: nn_npu + TxModel, off unless `OPENFISH_NPU_CHAIN=1` (binar
 step 2, R62). `~/p0/bin/default` was rebuilt at slorado 08068a3 (rocm-npu a0b9804c); the R59 binaries are in
 `~/p0/bin/default-2026-12-25-r59/`. Check run `2026-12-25_232615_default_check_r63`: basecalls 50/50 identical to R59,
 inference **16.77 s** (R59 18.63 s). Next: approach 5 (launch_overhead/README.md).
+
+## NPU waits for the iGPU — N, O, P, Q (2026-12-25, R66: analysis of the R62 trace, no run)
+
+Every NPU call starts with `hip_sync()` (`hipDeviceSynchronize`, trace span `ph:wait_igpu`), because its input is
+usually produced by iGPU work that is queued but not yet run. While the NPU waits, it is idle; while it runs, the CPU is
+blocked in the NPU wait, so the iGPU gets nothing new to do. The two devices take turns.
+
+The R62 trace (`2026-12-25_203137_exp-inflight_trace`, same binaries as the R63 default) has 1,141 such waits, **2.08
+s** in total. Matching each wait against the iGPU kernels and copies inside it (script
+`npu-adapting/9-16-npu-adapting-session/r66_wait_igpu_gaps.py`) splits it into:
+
+- **~1.0 s of one-off stalls**: about 10 waits of 80-210 ms, each the first iGPU copy into a staging buffer `nn_npu`
+  has just allocated (`hipExtMallocWithFlags`). The iGPU sits idle until the copy starts.
+- **~1.05 s of real iGPU work** the NPU waits for:
+
+| NPU op | iGPU work in its waits | s |
+|---|---|---|
+| conv | torch im2col, pad and bf16 cast (`direct_copy`) | 0.39 |
+| conv | `nn_npu` copy of the input into staging | 0.07 |
+| wqkv | staging copy 0.14 + 2-D copy into the rope-extended A rows 0.04 | 0.20 |
+| out_proj | staging copy of the attention output (attention itself finished earlier) | 0.16 |
+| norm1 + norm2 | torch copies building the `[x \| y]` rows | 0.13 |
+| crf, fc1 | staging copy (crf), input cast (fc1) | 0.06 |
+
+None of N-Q is Z: N, O and Q remove work, and only P's second option hides work behind the NPU, locally inside conv.
+Caveat from R60: removed copies only pay if they are on the critical path. These are measured inside NPU waits, so they
+should be, but the end-to-end gain can still come in below the trace number.
+
+| # | change | kind | est. saving | notes |
+|---|---|---|---|---|
+| N | Producers write straight into NPU-visible pool memory (L extended to the ops it did not cover) | TxModel / CRFModel hooks (`HAVE_NPU`) + nn_npu; kernels unchanged | ~0.4 s | should stay bit-identical |
+| O | One-off staging stalls: find the ~100 ms cost, then share or pre-allocate staging | small test, then nn_npu | up to ~1 s on 50 reads | fixed cost per run, not per read |
+| P | conv's im2col prep: overlap it with the NPU (or remove it, J) | `conv1d_npu` + nn_npu start / wait split | up to 0.39 s | bit-identical; J is the kernel alternative |
+| Q | norm `[x \| y]` rows: no torch copies to build them | kernel input change or producers writing into the halves | ~0.13 s | smallest; after N |
+
+Suggested order: N first (largest steady-state item, proven pattern), O's small test alongside it, then P, then Q.
+
+### N — producers write straight into NPU-visible memory
+
+L step 1 put the ff and norm hand-offs in `npu_shared_alloc` pool memory, so those NPU launches bind the tensor in place.
+The ops it did not cover still get their input copied into a call-sized pool staging buffer by the in-flight path,
+inside the NPU's wait. N allocates those producer outputs in the pool, so the copy disappears:
+
+- **out_proj** (0.16 s): the contiguous attention output (the reshape after sdp_attn) is written into a pool tensor
+  instead of ordinary torch memory.
+- **wqkv** (0.20 s): wqkv reads A rows extended with the rope-table columns (D, R52), so today's staging buffer has a
+  wider row pitch than the norm output. The norm would write into a pool tensor of `[rows, KA]` with the table columns
+  filled once, so wqkv binds it directly and both the staging copy and the 2-D copy go.
+- **conv** (0.07 s): the bf16 im2col matrix is cast into a pool tensor (`npu_shared_cast`, as fc1's input already is).
+- **crf** (~0.04 s): its input in the pool.
+
+Same values, same kernels, so basecalls should stay identical. Check: the 50-read run, plus a trace to confirm the waits
+shrink.
+
+### O — one-off staging stalls
+
+About 10 waits per 50-read run each lose 80-210 ms, with the iGPU idle, before the first copy into a staging buffer
+that was just allocated with `hipExtMallocWithFlags`. They fall on the first call of each conv layer, the first wqkv /
+out_proj calls in batch 0, and one conv + one addrmsnorm in batch 1 (likely a new size for the smaller last batch). It
+is ~6% of the 50-read benchmark but a fixed cost, so long runs absorb it.
+
+Not yet known: whether the cost is the iGPU's first touch of new uncached memory or the dma-buf export / XRT import. A
+small standalone test (allocate, optionally export + import, then time the first `hipMemcpyAsync`) tells which. The fix
+is then fewer allocations (one staging pool shared by all ops, reused across calls and batches) or allocating and
+touching them at setup.
+
+### P — conv's im2col prep
+
+For each slice of 8 chunks, `conv1d_npu` (`thirdparty/dorado/CRFModel.cpp:51`) has the iGPU pad, unfold / permute and
+materialize the im2col matrix, pad K to 256 and cast to bf16 (0.39 s in waits), then runs the NPU GEMM, then copies the
+result into `out`. 16 slices per layer, each a strict iGPU -> NPU -> iGPU round.
+
+Option 1, overlap: split the NPU call into start and wait (the in-flight run cache from R62 already holds the runs), so
+slice b + 1's prep is queued and runs on the iGPU while the NPU runs slice b. The NPU then waits only when the prep is
+longer than the GEMM. Needs two alternating input buffers. Same values, so bit-identical. This is overlap, like Z, but
+local to one op: no batch split, no attention.
+
+Option 2, remove: J (im2col inside the kernel), which also cuts the bytes the conv GEMM reads. More work, bigger payoff.
+
+### Q — norm `[x | y]` rows
+
+`addrmsnorm_npu_dev_xy` takes x and the residual y side by side in one buffer, and torch copies build those rows before
+each norm (norm1 + norm2: 0.13 s in waits). Either the kernel reads x and y from two separate inputs (kernel and
+nn_npu change), or the producers (out_proj, fc2 and the previous norm) write their outputs into the two halves of a pool
+buffer with a row pitch. Smallest of the four; the second form shares N's plumbing, so it goes after N.
